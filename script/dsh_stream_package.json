@@ -1,0 +1,21 @@
+{
+  "_": [
+    "The package manifest script/sandbox.sh installs beside script/dsh_stream.mjs,",
+    "as $DSH_HOME/profiles/headless/gsb-stream/package.json, for a --harness",
+    "deepseek run.",
+    "",
+    "It exists because dsh-base's plugin-package-inventory-deepseek resolves every",
+    "active plugin to an owning package on each request: a loose module is charged",
+    "to the nearest package.json above it, which for a plugin dropped beside the",
+    "patch is the profile manifest dsh scaffolds -- and that one declares a name",
+    "with no version, which the resolver rejects by throwing. The throw arrives as",
+    "REQUEST_EXTENSION on the first request and every one after it, so the run dies",
+    "before the agent's first token. This manifest ends that walk one directory",
+    "earlier, with a name and a version the resolver accepts."
+  ],
+  "name": "gsb-dsh-stream",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs"
+}

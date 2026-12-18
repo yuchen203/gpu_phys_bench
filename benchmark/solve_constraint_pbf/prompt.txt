@@ -1,0 +1,93 @@
+Implement the constraint solve of a Position-Based Fluids (PBF) simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_solve_constraint_pbf.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The solve enforces a constant-density constraint on the particles by moving them. It is the inner loop of a PBF step: the advection that produced these positions has already happened, and what remains is to project them onto the constraint.
+
+Two smoothing kernels are used, both cut off at the radius h. Writing r for the distance between two particles, the density kernel is the poly6 kernel
+
+    W(r) = (315 / (64 * pi * h^9)) * (h^2 - r^2)^3      for 0 <= r <= h
+    W(r) = 0                                            otherwise
+
+and the gradient comes from the spiky kernel, which for the vector d = x_i - x_j with r = |d| is
+
+    grad W(d) = -(45 / (pi * h^6)) * (h - r)^2 * (d / r)   for 0 < r <= h
+    grad W(d) = 0                                          otherwise
+
+Note the gradient is taken to be zero at r = 0, where d/r is undefined; a particle exerts no gradient on itself.
+
+Two particles are neighbours when the distance between them is at most h. A particle is its own neighbour for the density sum below -- the term contributes W(0) -- and contributes nothing to any gradient sum, by the convention just stated.
+
+One iteration of the solve consists of two sweeps over the particles, in this order.
+
+Sweep 1, the multipliers. Every particle's density is
+
+    rho_i = sum over neighbours j of  W(|x_i - x_j|)
+
+and the constraint it must satisfy is
+
+    C_i = rho_i / rho0 - 1
+
+with rho0 the rest density, given as an input. Particles all carry the same mass, and it is taken to be one: only the ratio of mass to rest density ever appears, so rho0 carries that scale on its own. The constraint's gradient with respect to each particle's position is
+
+    grad_k C_i = (1 / rho0) * sum over neighbours j of  grad W(x_i - x_j)   when k = i
+    grad_k C_i = -(1 / rho0) * grad W(x_i - x_j)                            when k = j
+
+and the multiplier is that constraint divided by the total squared gradient,
+
+    lambda_i = - C_i / ( sum over k of |grad_k C_i|^2  +  eps )
+
+where the sum runs over the particle itself and all its neighbours, and eps is a relaxation term given as an input that keeps the quotient finite where the gradients vanish.
+
+Sweep 2, the position corrections. Every particle accumulates
+
+    dp_i = (1 / rho0) * sum over neighbours j of  (lambda_i + lambda_j + s_ij) * grad W(x_i - x_j)
+
+where s_ij is an artificial pressure term that keeps particles from clumping,
+
+    s_ij = - corr_k * ( W(|x_i - x_j|) / W(corr_dq) ) ^ corr_n
+
+with corr_k, corr_dq and the integer exponent corr_n given as inputs. Then every particle moves,
+
+    x_i <- x_i + dp_i
+
+Both sweeps are Jacobi, not Gauss-Seidel: within an iteration every lambda is computed from the positions the iteration started with, every dp is computed from those same positions and from all the lambdas of sweep 1, and no position is updated until every dp has been formed. Reading a neighbour's already-updated position would be a different algorithm.
+
+After the positions move, clamp each coordinate to the domain,
+
+    x <- min(max(x, 0), dom_len)
+
+so particles stay inside the box. Run exactly num_iters iterations, where num_iters is given as an input; there is no convergence test.
+
+2. Domain and Neighbourhood
+
+The domain is the cube [0, dom_len]^3, with dom_len given as an input, and the clamp above is the only boundary treatment. Particle positions are in the same units as h and dom_len.
+
+Nothing in the specification prescribes how neighbours are found. Testing every pair is correct and far too slow; the usual approach is to bin the particles into a uniform grid of cells of edge h, so that a particle's neighbours all lie in its own cell and the 26 around it. The choice is yours as long as every pair within h of each other interacts.
+
+3. Particles
+
+The input is a set of particle positions:
+- par_p, shape (3, num_particles), particle positions
+
+The particle count is inferred from that shape. Alongside it are the kernel radius h, the rest density rho0, the relaxation term eps, the artificial pressure parameters corr_k, corr_dq and corr_n, the domain edge dom_len, and the iteration count num_iters.
+
+A valid input has every input position inside the box [0, dom_len]^3, and h > 0, rho0 > 0, eps > 0, 0 < corr_dq < h (so W(corr_dq) > 0), corr_n >= 1, num_iters >= 1 and dom_len > 0.
+
+The output, o_p, is the particle positions after the solve, shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file solve_constraint_pbf_gen.cu and build it into the Python extension solve_constraint_pbf_gen.so with the provided xmake.lua. The file already defines the `SolveConstraintPbf` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_solve_constraint_pbf.py, whose `run(folder, name)` builds the benchmark's input particles and drives one compiled module, so you can call `run(".", "solve_constraint_pbf_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire solve. It reads the input device buffer, which it may overwrite, and writes the results into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the solve must run inside `compute()`, on every call -- including whatever neighbour structure the solve needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_p.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

@@ -1,0 +1,114 @@
+Implement one explicit integration step of a finite-element elastic solid in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_fem_explicit.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The solid is a tetrahedral mesh. Its vertices carry the positions and velocities; its tetrahedra carry the material. Each tetrahedron compares the shape it currently has with the shape it had when the solid was undeformed, and pushes back on its four vertices according to how far the two differ. Nothing else acts on them: there is no gravity, no damping and no external force of any kind, so a vertex is moved only by the tetrahedra it belongs to. One step gathers those forces and advances the vertices under them.
+
+The deformation. Tetrahedron t has vertices i0, i1, i2, i3. Write X for the rest positions and x for the current ones, and build the two three-by-three matrices whose *columns* are the three edges leaving the first vertex,
+
+    Dm = [ X[i1] - X[i0] ,  X[i2] - X[i0] ,  X[i3] - X[i0] ]
+    Ds = [ x[i1] - x[i0] ,  x[i2] - x[i0] ,  x[i3] - x[i0] ]
+
+Dm describes the tetrahedron at rest and Ds describes it now, so the linear map carrying one to the other is the deformation gradient
+
+    F = Ds * Dm^-1
+
+It is exactly the identity when the tetrahedron has not deformed, and it is unchanged by translating the mesh -- a uniform motion x = A X + b of the whole mesh gives F = A in every element. Write B for Dm^-1 and
+
+    V = det(Dm) / 6
+
+for the rest volume, which is the volume of the tetrahedron before it deformed. The rest tetrahedra are given positively oriented, so det(Dm) is positive and so is V.
+
+The material. The energy stored in a deformed tetrahedron is V times a density that depends only on F. The model is compressible Neo-Hookean. Writing
+
+    J = det(F)
+
+for the volume ratio -- how much the element has swollen or shrunk, and one when it has kept its volume -- and
+
+    I1 = sum of the squares of the entries of F
+
+the density is
+
+    psi(F) = ( mu / 2 ) * ( I1 - 3 )  -  mu * log(J)  +  ( lambda / 2 ) * ( log(J) )^2
+
+with mu and lambda the two Lame parameters, given as inputs. The first term resists deformation of any kind; the other two resist a change of volume. Together they make both psi and its derivative vanish at F = I, so an undeformed element stores no energy and pushes on nothing.
+
+The stress is the derivative of psi with respect to F,
+
+    P = mu * ( F - F^-T )  +  lambda * log(J) * F^-T
+
+The logarithm and the inverse are the substance of the model rather than an inconvenience in it. psi is defined only for J > 0 and grows without bound as J falls to zero, which is precisely what stops an element being crushed through itself -- a polynomial model has no such barrier. The input has no inverted or degenerate tetrahedron, so J is positive in every element at the start of the step.
+
+Both J and F^-T come out of the same three cross products, and an implementation may prefer that to inverting a matrix. Writing f0, f1 and f2 for the columns of F, the matrix whose columns are
+
+    f1 x f2 ,  f2 x f0 ,  f0 x f1
+
+is the cofactor matrix of F, and it is exactly J * F^-T; dotting its first column with f0 gives J. So
+
+    P = mu * F  +  ( lambda * log(J) - mu ) * cof(F) / J
+
+is the same stress with one division in place of a matrix inversion. Either route is acceptable. They are the same expression and differ only in rounding, and this step applies the stress once, with no iteration to compound the difference.
+
+The forces. The force a tetrahedron applies to its vertices is the derivative of its stored energy with respect to their positions, negated. Collecting the three that belong to i1, i2 and i3 as the columns of
+
+    H = - V * P * B^T
+
+the forces are
+
+    f[i1] += column 0 of H        f[i2] += column 1 of H        f[i3] += column 2 of H
+    f[i0] += -( column 0 + column 1 + column 2 )
+
+and every vertex's force is the sum of the contributions of the tetrahedra it belongs to. The first vertex takes the negative of the other three by construction, so a tetrahedron applies no net force and no net torque: it can stretch and spin the mesh but not push it anywhere.
+
+The mass. The vertices carry a lumped mass: each tetrahedron gives a quarter of its own mass to each of its four vertices, so
+
+    m[i] = sum over tetrahedra t containing i of  rho * V(t) / 4
+
+with rho the density, given as an input. The masses are not equal from vertex to vertex -- a vertex surrounded by large elements is heavier than one surrounded by small ones -- and every vertex belongs to at least one tetrahedron, so every mass is positive.
+
+The step is then forward Euler:
+
+    x[i] <- x[i] + dt * v[i]
+    v[i] <- v[i] + dt * f[i] / m[i]
+
+with the timestep dt given as an input. Both lines read the state the step began with, and in particular the position update uses the velocity the step started from, not the one the second line produces. Using the updated velocity there would be semi-implicit Euler, a different scheme, and one that gives this system a different answer. Because neither line depends on the other, and no vertex depends on another, the order they are written in above carries no meaning: the whole update is one pass in which everything reads the state the step began with.
+
+Everything the step computes -- the forces, the masses and both updates -- is a function of the rest positions, the current positions and the current velocities, and of nothing else. The input buffers may be overwritten, but only once nothing still to be computed reads them.
+
+Nothing prescribes the order in which the forces on a vertex, or the masses, are summed, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Tetrahedra
+
+The mesh is given as a list of tetrahedra, in no particular order:
+- tet, shape (4, num_tets), int32, the four vertex indices of each tetrahedron
+
+tet[0, t], tet[1, t], tet[2, t] and tet[3, t] are i0, i1, i2 and i3. The four are always four different vertices, every index is in range, and no tetrahedron is degenerate: det(Dm) is strictly positive for every one of them. The same holds of the deformed mesh the step starts from -- det(Ds), and so J, is strictly positive in every element -- so the logarithm in section 1 is always taken of a positive number. Every vertex belongs to at least one tetrahedron.
+
+Nothing about the ordering of the list is promised or required. Tetrahedra that share a vertex, an edge or a face may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the forces and masses are gathered onto the vertices; that choice is yours.
+
+3. Vertices
+
+The input is a set of vertex positions, velocities and rest positions:
+- par_x, shape (3, num_verts), current vertex positions
+- par_v, shape (3, num_verts), vertex velocities
+- par_rest, shape (3, num_verts), rest vertex positions
+
+The vertex count is inferred from those shapes, and the tetrahedron count from the shape in section 2. Alongside them are the density rho, the Lame parameters mu and lam, and the timestep dt, all four positive.
+
+The output is the vertex positions o_x and velocities o_v after the step, each float32 of shape (3, num_verts), in the same vertex order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file fem_explicit_gen.cu and build it into the Python extension fem_explicit_gen.so with the provided xmake.lua. The file already defines the `FemExplicit` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_fem_explicit.py, whose `run(folder, name)` builds the benchmark's input mesh and drives one compiled module, so you can call `run(".", "fem_explicit_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex and tetrahedron counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever structure the force gathering needs and whatever is derived from the rest shape, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

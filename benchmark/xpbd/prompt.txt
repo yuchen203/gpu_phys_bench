@@ -1,0 +1,130 @@
+Implement one implicit integration step of a mass-spring system in CUDA, solved by XPBD (extended position-based dynamics), exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_xpbd.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A cloth is a sheet of particles joined in pairs by springs, and once it is rolled or folded, parts of it far apart in the fabric lie close together in space. The step has two things to do. The springs must hold the fabric at the separations it prefers, and the parts of the sheet lying against each other must not pass through each other. Nothing else acts on the particles: there is no gravity, no damping and no external force of any kind.
+
+Every particle carries the same mass, and it is taken to be one, so the inverse mass w of every particle is also one.
+
+The step is implicit. Writing x and v for the positions and velocities the step starts from, and
+
+    y = x + dt * v
+
+for the position the particles would reach if nothing acted on them, the step looks for the positions that balance both kinds of constraint against the inertia carrying the particles toward y. XPBD reaches them by treating each constraint not as a force but as a condition that the solver repeatedly enforces, while remembering how hard it has had to push so far.
+
+The springs. Spring s joins particles a_s and b_s and prefers the separation rest_len[s], so its constraint function is
+
+    C_s(x) = | x[a_s] - x[b_s] |  -  rest_len[s]
+
+which is zero when the spring is at its rest length, positive when stretched and negative when compressed. A spring is a two-sided constraint: it resists being stretched and being compressed alike.
+
+The contacts. Two particles are in contact when they are closer together than the thickness of the cloth. The contact set is every unordered pair { i, j } with i not equal to j and
+
+    | x[i] - x[j] |  <  thickness
+
+evaluated at x, the positions the step is given -- not at y, and not at any position the iteration later reaches. It is found once, before anything else, and then held fixed: the particles move as the solve runs, but the set of pairs does not change and no pair is added or removed part way through. Each pair appears once, not twice. How the set is found is not prescribed -- a uniform grid, a hash, a sort -- and it is a substantial part of the work. Its size is a property of the input, not known before the search runs: storage for it either has to be a bound that holds for any input, reserved in `allocate()`, or be sized inside `compute()` from what the search finds (see section 4).
+
+Detecting at x rather than at y is deliberate and it is not a detail. A contact set is defined by a sharp threshold, so a pair sitting a hair either side of the thickness lands in the set or out of it, and the answer moves by a whole contact's worth. The positions x are handed to every implementation byte for byte, so every implementation asks the question of the same numbers; y would first have to be computed, and a single unit in the last place of disagreement there -- between a fused multiply-add and a multiply followed by an add, say, both perfectly correct -- moves every coordinate before any distance is taken, and with many pairs near the threshold that flips some of them. The set would then depend on how an implementation chose to round, which is not something a specification should leave open and then test.
+
+A contact between particles i and j is satisfied when they are at least `thickness` apart, so its constraint function is
+
+    C_ij(x) = | x[i] - x[j] |  -  thickness
+
+and unlike a spring it is one-sided: a contact may push its particles apart but must never pull them together. Two particles further apart than the thickness are not in violation of anything and the solve must leave them alone.
+
+Valid inputs guarantee that no two particles joined by a spring are closer together than the thickness at x, so no spring's two particles ever form a contact. Every contact is therefore two genuinely distant pieces of cloth meeting, and the contact set needs no rule excluding fabric neighbours.
+
+Both kinds. Write the constraint as C with particles i and j whichever kind it is. In both cases, with
+
+    d = x[i] - x[j]        r = | d |        n = d / r
+
+the gradient of C is n with respect to x[i] and -n with respect to x[j]. Where r is zero the direction is undefined; such a constraint contributes nothing to that iteration and its multiplier is left unchanged.
+
+The compliance. Neither a spring nor a contact is rigid, and this is what makes the solve XPBD rather than position-based dynamics. The compliance is the reciprocal of the stiffness, and what appears in the solve is that compliance divided by the square of the timestep,
+
+    alpha = 1 / stiff            alphaTilde = alpha / dt^2
+
+The same value is used for both kinds. alphaTilde is fixed for the whole step, and it is what makes the answer a property of the material rather than of how many iterations were run: a solver that dropped it would be doing position-based dynamics, whose stiffness depends on the iteration count, rather than XPBD, whose stiffness does not.
+
+The multipliers. Every constraint, spring or contact, carries a scalar Lagrange multiplier lambda recording the total impulse it has applied so far during this step. Every lambda is zero at the start of the step. None is carried over from any previous step, and none is reset between iterations.
+
+Write x_k for the positions at the start of iteration k. Start from x_0 = y with every lambda zero, and repeat the following num_iters times.
+
+Every constraint independently computes the increment to its own multiplier. Evaluating C, r and n at x_k,
+
+    for a contact, if C >= 0 it is separated: it contributes nothing this
+                   iteration and its multiplier is unchanged.
+
+    otherwise, and always for a spring,
+
+        deltaLambda = ( - C - alphaTilde * lambda ) / ( w[i] + w[j] + alphaTilde )
+
+with w = 1 for every particle, so the denominator is 2 + alphaTilde. For a contact only, because it may push but not pull, the multiplier is not allowed to go negative: if lambda + deltaLambda would be less than zero, deltaLambda is replaced by -lambda, which drives the multiplier to zero and no further. A spring's multiplier has no such restriction and takes either sign. Then
+
+    lambda  <-  lambda + deltaLambda
+
+and the increment moves the two particles along n,
+
+    the contribution to i is  + w[i] * deltaLambda * n
+    the contribution to j is  - w[j] * deltaLambda * n
+
+Every constraint proposes a correction to each of its two particles, and a particle belonging to many receives many proposals at once. They are applied together, averaged over everything acting on that particle and then under-relaxed:
+
+    dx[i]  =  the sum of the contributions above over every constraint that
+              particle i belongs to, springs and contacts alike
+
+    x_(k+1)[i]  =  x_k[i]  +  relax * dx[i] / count[i]
+
+where count[i] is the number of constraints particle i belongs to -- its springs plus its contacts, counted together, since both are pushing on the same particle and the average is over all of them. Because the contact set is fixed, so is count, and a contact counts whether or not it was active this iteration. A particle belonging to no constraint at all receives no contribution and is not moved: it keeps the position it had, which is the free-flight position y, and no division by zero arises.
+
+Dividing by count[i] is not decoration and it is not the same as folding it into relax. It is what makes the iteration stable: each particle's correction is shared out over everything pulling and pushing on it rather than summed as though each acted alone. Without it this iteration can diverge even at relax = 1, and the under-relaxation that would be needed to tame it instead changes the answer the iteration converges to.
+
+After the last iteration report
+
+    x   and   v = ( x - x_start ) / dt
+
+where x is the position after the last iteration and x_start is the input position par_x the step began with -- not y. Note that v is the velocity the positions actually reached imply, and it is the one to report.
+
+The number of iterations is fixed and given, and it is part of the answer rather than a matter of convergence. Running more of them would move the result: the iteration converges, but num_iters iterations is what the step is defined to be.
+
+Everything an iteration computes reads the state that iteration began with. No particle's position may be overwritten while any of that still remains to be formed from it, and in particular the constraints above are all evaluated at x_k, not at positions some other constraint has already had corrected. This is what makes the answer independent of the order the springs happen to be stored in and of the order the contacts happen to be found in, and it is required: applying each correction the moment it is computed, so that later constraints see earlier ones' work, would make the result depend on an ordering that nothing here fixes.
+
+Nothing prescribes the order in which the terms of any sum are accumulated, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Springs
+
+The springs are given as a list, in no particular order:
+- spring, shape (2, num_springs), the two particle indices of each spring
+- rest_len, shape (num_springs,), the preferred separation of each spring
+
+spring[0, s] and spring[1, s] are a_s and b_s. They are always two different particles, so no spring joins a particle to itself. Every index is in range. A particle may belong to any number of springs, including none, and the number varies from particle to particle.
+
+Nothing about the ordering of the list is promised or required. Springs that share a particle may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the corrections are gathered onto the particles, how the contacts are found, nor how count[i] is obtained; those choices are yours.
+
+The particles need not fill their bounding box, and the box need not be anywhere near a cube: large parts of it may be empty, and its extent along one axis may be many times its extent along another.
+
+3. Particles
+
+The input is a set of particle positions and velocities:
+- par_x, shape (3, num_particles), particle positions
+- par_v, shape (3, num_particles), particle velocities
+
+The particle count is inferred from those shapes, and the spring count from the shapes in section 2. Alongside them are the stiffness stiff, the cloth thickness `thickness`, the timestep dt, the iteration count num_iters, and the under-relaxation factor relax. A valid input has stiff > 0, thickness > 0, dt > 0, num_iters >= 1, relax > 0 and every rest_len[s] > 0, besides the guarantees on the springs given in sections 1 and 2. The contacts are not passed in: they are defined by the positions and the thickness, as section 1 sets out, and finding them is part of what is timed.
+
+The output is o_x and o_v, the particle positions and velocities after the step, each of shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file xpbd_gen.cu and build it into the Python extension xpbd_gen.so with the provided xmake.lua. The file already defines the `Xpbd` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_xpbd.py, whose `run(folder, name)` builds the benchmark's input system and drives one compiled module, so you can call `run(".", "xpbd_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle and spring counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever structure the spring gathering needs, the contact search and whatever acceleration structure it needs, whatever is counted or built once before the first iteration, every one of the num_iters iterations, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

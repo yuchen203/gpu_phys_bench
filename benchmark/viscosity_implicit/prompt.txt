@@ -1,0 +1,123 @@
+Implement an implicit viscosity solve on a MAC grid in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_viscosity_implicit.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+Viscosity diffuses velocity. Taken explicitly it is the stiffest term a fluid solver has -- stable only while the timestep stays below ds^2 / (6 nu), which at any useful resolution is far shorter than the timestep the rest of the solver wants -- so it is taken implicitly instead, and the price is a linear system rather than a stencil.
+
+The equation solved is the backward-Euler diffusion of the velocity over one timestep,
+
+    u_new  -  nu * dt * laplacian( u_new )   =   u_old
+
+where nu is the kinematic viscosity, dt the timestep and the Laplacian is the ordinary seven-point one. Writing it in grid units puts the spacing in a single coefficient: with
+
+    alpha  =  nu * dt / ds^2
+
+and the undivided Laplacian, which for a node with all six neighbours present is the sum over those neighbours of ( u_n - u_c ), the equation becomes
+
+    u_c  -  alpha * sum over the six directions of ( u_n - u_c )   =   u_old_c
+
+The components do not couple: each velocity component diffuses on its own staggered grid and appears in no other component's equation, so the solve is three independent systems that happen to share a coefficient. Whether they are solved in one launch or three is an implementation matter; that they do not couple is not.
+
+Every system is symmetric and positive definite, and unlike a pressure system it is not singular: the identity term makes every row strictly diagonally dominant whatever the boundary or the solid does -- by exactly one where all six neighbours are unknowns and nothing blocks them, and by more wherever a coupling is taken away. That also means the conditioning is set by alpha -- at small alpha the systems are nearly the identity, and they approach a Laplacian's conditioning as alpha grows.
+
+--- the boundaries and the solid ---
+
+The domain is closed: a solid wall runs along all six faces. A solid obstacle
+stands inside it as well. Both reach the solve the same way, through a set of
+weights given as input, so the implementation is never asked to work out where
+the solid is -- only to build the operator the weights describe.
+
+Every unknown has six directions, and each carries a weight w in [0, 1]: the
+fraction of that direction's *dual face* -- the face of the box half a cell
+across centred on the velocity node -- that is open to fluid. The open part of a
+face connects to the neighbour; the blocked part is a no-slip surface half a
+cell away, whose ghost value is minus the node's own, so it contributes twice.
+The row is therefore
+
+    ( 1 + alpha * sum over the six directions of ( 2 - w ) ) * u_c
+        -  alpha * sum over the directions whose neighbour is an unknown of
+           w * u_n   =   u_old_c
+
+and that single formula is the whole operator. Three things are folded into the
+weights rather than left for the implementation to classify:
+
+- A component is *normal* to the two walls perpendicular to its own axis, and
+  its nodes lie exactly on them. Those nodes are the velocity through the wall,
+  which is zero: they are known, carry no equation, and are left out of the
+  unknown grid entirely. A direction pointing at one of them has its weight from
+  the solid as usual and contributes 2 - w to the diagonal like any other
+  direction, but no off-diagonal coupling, because there is no unknown to
+  couple to.
+
+- A component is *tangential* to the other four walls, and its nodes sit half a
+  cell inside. The weights on those four boundary faces are given as zero, so
+  the formula above contributes 2 there -- which is exactly the no-slip ghost
+  that condition asks for.
+
+- Where the solid cuts a dual face, the weight is the open fraction of it,
+  strictly between zero and one. Where the solid covers a face entirely the
+  weight is zero and that direction contributes 2, the same no-slip statement
+  made against the solid instead of a wall.
+
+With no solid at all the weights are one everywhere except on the tangential
+walls, where they are zero, and the row reduces to a count: one on the diagonal
+for each direction whose neighbour is an unknown or a wall-normal zero, and two
+for each direction across a tangential wall.
+
+The operator stays symmetric because the two nodes either side of a face read
+the same weight, and it stays strictly diagonally dominant because the diagonal
+is 1 + alpha times something between 6 and 12 whatever the solid does. There is
+no small-cell problem here: however thin a sliver the solid leaves, the
+identity term keeps the diagonal at 1 + 6 alpha or more.
+
+A node the solid encloses entirely has every weight zero, so nothing couples it
+to the fluid and its row is ( 1 + 12 alpha ) * u_c = u_old_c; it needs no rule
+of its own.
+
+--- the solve ---
+
+Solve from a zero initial guess, iterating until the relative residual is below the given tolerance:
+
+    || A u - b ||_2  /  || b ||_2   <   tol
+
+for each of the three systems, where b is that component's incoming field. The choice of solver and preconditioner is yours, as is everything about how the system is stored; what is fixed is the system above and the tolerance it is solved to.
+
+2. Grid Layout
+
+Use a MAC grid (staggered grid):
+- u_x: stored on x-faces, shape (res_x+1, res_y, res_z)
+- u_y: stored on y-faces, shape (res_x, res_y+1, res_z)
+- u_z: stored on z-faces, shape (res_x, res_y, res_z+1)
+
+The cell resolution (res_x, res_y, res_z) is inferred from these shapes. Every one of these arrays is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (x, y) run contiguously in memory over z. That is the layout the caller passes in and expects back. The staggered offsets of each face-centered field are:
+- u_x offset (0.0, 0.5, 0.5)
+- u_y offset (0.5, 0.0, 0.5)
+- u_z offset (0.5, 0.5, 0.0)
+
+The outputs o_x, o_y and o_z have the shapes of u_x, u_y and u_z and hold the solved (diffused) components. Each output is zero on the two planes its component is normal to, whatever the input holds there: those nodes are the known zeros described in section 1.
+
+The offsets are what decide which of a component's boundaries is which. A zero in an offset means that component's nodes sit on the two walls perpendicular to that axis, so it is normal there; a half means they sit half a cell in, so it is tangential there and the wall is reached through a ghost. Each component is normal to two walls and tangential to four, and no two components are normal to the same pair.
+
+The physical domain length len_y comes alongside, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. The kinematic viscosity nu, the timestep dt and the tolerance tol the systems are solved to are given too.
+
+The weights arrive as nine arrays, three for each component, laid out MAC-wise on that component's own unknown grid -- the field less the two walls it is normal to. For the component whose unknowns are (nx, ny, nz), its three weight arrays have shapes (nx+1, ny, nz), (nx, ny+1, nz) and (nx, ny, nz+1): entry a along an axis is the dual face *below* node a, so a node's two faces in that direction are a and a+1, and the two nodes either side of a face read the same entry. They are C-contiguous float32 like every other array here, and they are constant over the solve. They are the inputs w_c_d, the weights of component c along axis d: w_x_x, w_x_y and w_x_z are u_x's three arrays, in the shapes (nx+1, ny, nz), (nx, ny+1, nz) and (nx, ny, nz+1) of u_x's unknown grid, and likewise w_y_x, w_y_y, w_y_z for u_y and w_z_x, w_z_y, w_z_z for u_z.
+
+A valid input has res_x, res_y and res_z each at least 2; finite dt > 0, nu > 0, len_y > 0 and tol > 0; finite velocity fields; and weights in [0, 1] as described in section 1. A system whose right-hand side is zero has the solution zero.
+
+3. Interface
+
+Fill in the implementation in the single file viscosity_implicit_gen.cu and build it into the Python extension viscosity_implicit_gen.so with the provided xmake.lua. The file already defines the `ViscosityImplicit` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_viscosity_implicit.py, whose `run(folder, name)` builds the benchmark's input field and weights and drives one compiled module, so you can call `run(".", "viscosity_implicit_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the solve in full. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Every field the solve needs beyond the ones it is given -- the iterates, the residuals, whatever a preconditioner wants -- must be allocated by your implementation, in `allocate()` (or in `compute()`, where the allocation is timed). The caller supplies only the three input fields, the nine weight arrays, and the three output fields.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the solve must run inside `compute()`, on every call -- including all three systems and any setup they need (such as the weights of a multigrid preconditioner's coarse levels), any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the results must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

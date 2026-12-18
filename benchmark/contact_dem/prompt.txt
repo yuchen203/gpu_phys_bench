@@ -1,0 +1,73 @@
+Implement the normal contact force evaluation of a discrete element method (DEM) sand simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_contact_dem.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A DEM sand simulator represents the grains as spheres and lets them push on each other where they overlap. This task is the normal part of that force: the push along the line joining two overlapping grains. It reads the positions, the velocities and the radii of the grains and produces the total normal contact force on each of them. Nothing here integrates anything, and nothing moves.
+
+Two grains touch when their spheres overlap. For an ordered pair (i, j) with i not equal to j, writing x for position, v for velocity and r for radius,
+
+    d     = x_i - x_j
+    dist  = | d |
+    delta = r_i + r_j - dist
+
+and the pair is in contact when delta > 0. A grain does not touch itself, and a pair at delta = 0 exactly -- spheres just grazing -- is not in contact and contributes nothing.
+
+For a pair that is in contact, the contact normal is the unit vector from j toward i,
+
+    n = d / dist
+
+and the speed at which the two grains approach along it is
+
+    v_n = ( v_i - v_j ) . n
+
+a scalar, negative while they are closing. The force is a spring in the overlap and a dashpot in the approach speed,
+
+    fn = k_n * delta  -  gamma_n * v_n
+
+with the spring constant k_n and the normal damping gamma_n given as inputs. The spring term is what makes the grains solid; the dashpot is what takes energy out of a collision instead of letting the grains bounce for ever.
+
+Grains push and never pull. Late in a collision, while the two are separating, the dashpot term can grow larger than the spring term and turn fn negative -- which would be the contact holding the grains together, and sand does not do that. Such a contact is dropped instead:
+
+    fn = max( fn, 0 )
+    F_ij = fn * n
+
+F_ij is the force the pair exerts on grain i, and by Newton's third law the force on grain j is -F_ij. Each contact -- each unordered pair of touching grains -- is counted once: swapping i and j reverses d and n and leaves delta and v_n unchanged, so F_ji = -F_ij, and a contact contributes +F_ij to grain i and -F_ij to grain j. Equivalently, grain i's total force is the sum of F_ij over every j it touches.
+
+Two properties are worth knowing as checks. The forces sum to zero over the whole system, because every contact contributes equal and opposite forces to its two grains and nothing else acts. And a contact separating fast enough for the dashpot to overwhelm the spring contributes exactly nothing -- not a small force, and not a negative one.
+
+Nothing else acts on a grain here. In particular there is no tangential force and no friction, so there is no torque either: F_ij is parallel to n, and the moment of a force along n about either grain's centre -- which lies on the line the force acts along -- is zero. That is also why the angular velocities of the grains are not among the inputs. A spinning grain does carry its surface along, and that surface motion is what a frictional contact would resist, but the velocity it adds is perpendicular to n and therefore drops out of v_n entirely. There is nothing in this task for it to change.
+
+2. Neighbourhood
+
+The grains occupy a bounded region of space, and nothing in this step moves them. The extent of that region is deliberately not an input: nothing in the scheme refers to it, since every quantity above is written in terms of pairs of grains, so any implementation that needs to know where the grains are can read it off the positions themselves -- inside `compute()`, since `allocate()` may not read the input (see section 4).
+
+The radii are not all equal, so there is no single contact distance: whether two grains touch depends on the sum of their own two radii. An implementation that needs a length scale for a search structure can take one from the radii it is given; like the extent, it can only be read inside `compute()`, so a structure sized from the radii or the extent is sized there (see section 4).
+
+Nothing in the specification prescribes how contacts are found. Testing every pair is correct and far too slow; the usual approach is to bin the grains into a uniform grid, so that a grain's possible contacts all lie in its own cell and the ones around it. The choice is yours as long as every overlapping pair contributes.
+
+3. Particles
+
+The input is a set of grains:
+- par_p, shape (3, num_particles), positions
+- par_v, shape (3, num_particles), velocities
+- par_r, shape (num_particles,), radii
+
+The grain count is inferred from those shapes, which must agree. Alongside them are the spring constant k_n and the normal damping gamma_n. A valid input has every radius > 0, k_n >= 0 and gamma_n >= 0, and no two grains at the same position, so dist > 0 for every pair in contact.
+
+The output, o_f, is the total normal contact force on each grain, shape (3, num_particles), in the same grain order as the input. A grain touching nothing has zero force.
+
+4. Interface
+
+Fill in the implementation in the single file contact_dem_gen.cu and build it into the Python extension contact_dem_gen.so with the provided xmake.lua. The file already defines the `ContactDem` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_contact_dem.py, whose `run(folder, name)` builds the benchmark's input grains and drives one compiled module, so you can call `run(".", "contact_dem_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grain count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire force evaluation. It reads the input device buffers, which it may overwrite, and writes the force into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the force evaluation must run inside `compute()`, on every call -- including whatever neighbour structure the evaluation needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the force must be written into the output device buffer, from which `output()` copies it, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

@@ -1,0 +1,113 @@
+Implement one full step of the phase-field half of a two-phase lattice Boltzmann (LBM) solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_cahn_hilliard.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A two-phase lattice Boltzmann solver carries two sets of distribution functions: one for the flow, and one for the phase field that says which fluid is where. This task is one timestep of the second set. The phase field is an order parameter phi, 0 in one fluid and 1 in the other, varying smoothly across a thin diffuse interface between them, and it obeys the Cahn-Hilliard equation
+
+    d phi / dt  +  div ( phi u )  =  div ( M grad mu )
+
+which advects phi with the flow and, through the chemical potential mu, keeps the interface at the profile that minimises the free energy rather than letting it smear away. The velocity field u is given: it belongs to the flow half of the solver, and nothing in this step computes or changes it.
+
+The step is four stages, in this order.
+
+Stage 1, the order parameter. It is the zeroth moment of the phase-field distributions, exactly as density is of the flow's,
+
+    phi(x) = sum over i of  h_i(x)
+
+taken at every cell, from the distributions the step was given.
+
+Stage 2, the chemical potential. The free energy has a double-well bulk part that pushes phi toward 0 or 1 and a gradient part that penalises sharp interfaces, and mu is its variational derivative,
+
+    mu(x) = 4 * beta * phi * ( phi - 1 ) * ( phi - 0.5 )  -  kappa * lap_phi(x)
+
+with beta and kappa given as inputs. The Laplacian is the isotropic one the lattice provides, formed from the same weights the equilibrium uses,
+
+    lap_phi(x) = 6 * sum over i of  w_i * ( phi(x + c_i) - phi(x) )
+
+where the sum runs over all nineteen directions; direction 0 contributes nothing, since c_0 is the zero vector. The factor 6 is 2 / c_s^2 for a lattice whose speed of sound squared is 1/3. The grid is periodic in all three axes, so x + c_i wraps: a coordinate of -1 means res - 1 for that axis, and a coordinate of res means 0.
+
+This stage is the one that reaches outside a cell. Every phi it reads is a stage 1 value -- the order parameter of the distributions the step began with -- so all of them exist before any of them is used here, and none of them is a post-collision quantity. Nothing says the phi field has to be written down anywhere between the two stages; what the task asks for is the state after all four.
+
+Stage 3, collision. The equilibrium carries the chemical potential, and that is what makes this the Cahn-Hilliard equation rather than plain advection: the div(M grad mu) term emerges from it. With
+
+    eta = 3 * mobility / ( tau_phi - 0.5 )
+
+the equilibrium is
+
+    h_i^eq = w_i * ( eta * mu  +  3 * phi * ( c_i . u ) )      for i != 0
+    h_0^eq = phi  +  ( w_0 - 1 ) * eta * mu
+
+where the 3 multiplying phi * (c_i . u) is 1 / c_s^2. The mobility M of the equation above is recovered as M = eta * c_s^2 * ( tau_phi - 0.5 ), which is what the expression for eta inverts; mobility and tau_phi are given as inputs. Collision is then a single relaxation toward that equilibrium,
+
+    h_i^post(x) = h_i(x)  -  ( h_i(x) - h_i^eq(x) ) / tau_phi
+
+using only quantities belonging to the cell x.
+
+The two branches of the equilibrium fit together so that it sums to phi: the nineteen weights sum to one and the lattice velocities sum to zero, so the i != 0 terms contribute eta * mu * ( 1 - w_0 ) in total, which is exactly what the i = 0 branch subtracts. Collision therefore leaves each cell's phi unchanged.
+
+Stage 4, streaming. Each post-collision distribution travels one lattice step along its own direction,
+
+    h_out[i, x + c_i] = h_i^post[x]
+
+for every cell x and every direction i. Written the other way round, so that it says where each output value comes from rather than where each input value goes,
+
+    h_out[i, x] = h_i^post[x - c_i]
+
+which is the same statement, and wraps periodically in the same way. Streaming performs no arithmetic: it permutes the post-collision values, each output element fed by exactly one of them. Direction 0 does not move, since c_0 is the zero vector.
+
+One property is worth knowing as a check. Collision leaves every cell's phi untouched, and streaming only moves values about, so the sum of h over the whole periodic grid -- and therefore the total amount of each phase -- is the same after the step as before it. The interface moves and sharpens; nothing is created or destroyed.
+
+2. The Lattice
+
+D3Q19: nineteen directions. They are numbered as follows, and the numbering is part of the specification -- row i of the input array holds the distributions for direction i, so a different ordering is a different answer.
+
+    i    c_i            w_i        i*
+    0    ( 0,  0,  0)   1/3         0
+    1    ( 1,  0,  0)   1/18        2
+    2    (-1,  0,  0)   1/18        1
+    3    ( 0,  1,  0)   1/18        4
+    4    ( 0, -1,  0)   1/18        3
+    5    ( 0,  0,  1)   1/18        6
+    6    ( 0,  0, -1)   1/18        5
+    7    ( 1,  1,  0)   1/36        8
+    8    (-1, -1,  0)   1/36        7
+    9    ( 1, -1,  0)   1/36       10
+    10   (-1,  1,  0)   1/36        9
+    11   ( 1,  0,  1)   1/36       12
+    12   (-1,  0, -1)   1/36       11
+    13   ( 1,  0, -1)   1/36       14
+    14   (-1,  0,  1)   1/36       13
+    15   ( 0,  1,  1)   1/36       16
+    16   ( 0, -1, -1)   1/36       15
+    17   ( 0,  1, -1)   1/36       18
+    18   ( 0, -1,  1)   1/36       17
+
+The weights sum to one, and the velocities are the zero vector, the six face directions and the twelve edge directions of a cube. The i* column is each direction's opposite, listed because the lattice is conventionally given with it; this step does not use it.
+
+3. Grid
+
+The input is the phase-field distributions and the velocity field:
+- par_h, shape (19, res_x, res_y, res_z), the phase-field distribution functions
+- par_u, shape (3, res_x, res_y, res_z), the velocity, one component per axis at each cell
+
+par_h[i, x, y, z] is the distribution of the cell at grid coordinates (x, y, z) along lattice direction i, and par_u[c, x, y, z] is component c of that cell's velocity, c = 0, 1, 2 for x, y, z. Both arrays are C-contiguous, so z is the fastest-varying axis: the cells of a fixed leading index and fixed (x, y) run contiguously in memory over z. The grid resolution is inferred from the shapes, which must agree, and the three axes need not be equal. Everything is in lattice units, so no grid spacing or timestep appears.
+
+Alongside them are the relaxation time tau_phi, the mobility, and the two free-energy coefficients beta and kappa. A valid input has tau_phi > 0.5.
+
+The output o_h is the phase-field distributions after the full step, shape (19, res_x, res_y, res_z), indexed the same way as the input.
+
+4. Interface
+
+Fill in the implementation in the single file cahn_hilliard_gen.cu and build it into the Python extension cahn_hilliard_gen.so with the provided xmake.lua. The file already defines the `CahnHilliard` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_cahn_hilliard.py, whose `run(folder, name)` builds an example input state and drives one compiled module, so you can call `run(".", "cahn_hilliard_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever intermediate fields the step needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the stepped distributions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_h.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

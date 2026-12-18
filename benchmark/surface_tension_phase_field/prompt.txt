@@ -1,0 +1,103 @@
+Implement the surface tension force of a phase-field two-phase solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_surface_tension_phase_field.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A two-phase solver carries a phase field, an order parameter phi that is 0 in one fluid and 1 in the other and varies smoothly across a thin diffuse interface between them. The phase field says where the interface is; this task is the force that interface exerts on the fluid, which is what the momentum half of the solver needs from it. Nothing here moves the interface -- phi is read and not modified -- and nothing here needs the velocity.
+
+The force comes from the free energy the phase field carries. That energy has a double-well bulk part, which pushes phi toward 0 or 1 and is what keeps the two fluids from mixing, and a gradient part, which penalises sharp interfaces and is what gives the interface a finite thickness and an energy per unit area. Its variational derivative is the chemical potential, and the force is that potential times the gradient of the field it acts on,
+
+    F = mu * grad phi
+
+which is the potential form of the surface tension force. Written this way it is a single product of two things the phase field already determines, and both of them come from the same neighbourhood of the same field.
+
+The force at a cell is built in three stages.
+
+Stage 1, the chemical potential.
+
+    mu(x) = 4 * beta * phi * ( phi - 1 ) * ( phi - 0.5 )  -  kappa * lap_phi(x)
+
+with beta and kappa given as inputs. The Laplacian is the isotropic one the lattice provides,
+
+    lap_phi(x) = 6 * sum over i of  w_i * ( phi(x + c_i) - phi(x) )
+
+where the sum runs over all nineteen directions of the D3Q19 lattice listed in section 2; direction 0 contributes nothing, since c_0 is the zero vector. The factor 6 is 2 / c_s^2 for a lattice whose speed of sound squared is 1/3.
+
+Stage 2, the gradient. From the same neighbourhood, weighted the same way but carrying the lattice velocity,
+
+    grad phi(x) = 3 * sum over i of  w_i * c_i * ( phi(x + c_i) - phi(x) )
+
+a vector, where the factor 3 is 1 / c_s^2. Subtracting phi(x) from each neighbour changes nothing in exact arithmetic -- the weights sum to one and the weights times the velocities sum to the zero vector, so both subtractions cancel -- and it is written that way in both stages because it is the more accurate of the two forms in single precision.
+
+The two stages read exactly the same nineteen cells. A scalar Laplacian and a vector gradient are different reductions of one neighbourhood, not two neighbourhoods, and nothing requires an implementation to visit it twice.
+
+Stage 3, the force.
+
+    F(x) = mu(x) * grad phi(x)
+
+a vector, each of whose three components is the one chemical potential times the corresponding component of the gradient.
+
+The grid is periodic in all three axes, so x + c_i wraps: a coordinate of -1 means res - 1 for that axis, and a coordinate of res means 0. There is no wall and no other boundary treatment anywhere in this task, and no cell is a special case.
+
+Two things are worth knowing about this force.
+
+Where it lives. Away from an interface phi approaches 0 or 1, the gradient and the double-well term both approach zero, and so does the force. It is exactly zero wherever either factor is exactly zero: in particular, wherever all nineteen cells the stencils read hold exactly the same value, the gradient is exactly zero, and so is the force, whatever that value is. Whether and where such cells occur depends on the input. Nothing in the specification says an implementation must evaluate the stencil where the answer is already known, but a cell whose answer is not known exactly from those rules must be evaluated.
+
+What it is worth. The coefficients beta and kappa are not free: for a surface tension sigma and an interface thickness W they are beta = 12 sigma / W and kappa = 1.5 sigma W, and those are the values that make
+
+    phi = 0.5 * ( 1 + tanh( 2 d / W ) )
+
+for d the signed distance to the surface an equilibrium of the free energy. With them, integrating F across the interface of a spherical drop of radius R gives the Laplace pressure, 2 sigma / R, directed inward -- which is the check that the force is the surface tension force and not merely something that lives near an interface. On a lattice the integral comes out somewhat under the continuum value, which is the discretisation and not an error.
+
+2. The Lattice
+
+D3Q19: nineteen directions. They are numbered as follows. The numbering is not observable in the answer -- both stages sum over all of it -- but the velocities and the weights are, since they are what fix the two stencils.
+
+    i    c_i            w_i
+    0    ( 0,  0,  0)   1/3
+    1    ( 1,  0,  0)   1/18
+    2    (-1,  0,  0)   1/18
+    3    ( 0,  1,  0)   1/18
+    4    ( 0, -1,  0)   1/18
+    5    ( 0,  0,  1)   1/18
+    6    ( 0,  0, -1)   1/18
+    7    ( 1,  1,  0)   1/36
+    8    (-1, -1,  0)   1/36
+    9    ( 1, -1,  0)   1/36
+    10   (-1,  1,  0)   1/36
+    11   ( 1,  0,  1)   1/36
+    12   (-1,  0, -1)   1/36
+    13   ( 1,  0, -1)   1/36
+    14   (-1,  0,  1)   1/36
+    15   ( 0,  1,  1)   1/36
+    16   ( 0, -1, -1)   1/36
+    17   ( 0,  1, -1)   1/36
+    18   ( 0, -1,  1)   1/36
+
+The weights sum to one, and the velocities are the zero vector, the six face directions and the twelve edge directions of a cube.
+
+3. Grid
+
+The input is the phase field:
+- par_phi, shape (res_x, res_y, res_z), the order parameter, 0 in one fluid and 1 in the other
+
+par_phi[x, y, z] is the order parameter of the cell at grid coordinates (x, y, z). The array is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (x, y) run contiguously in memory over z. The grid resolution is inferred from that shape, and the three axes need not be equal. Everything is in lattice units, so no grid spacing appears.
+
+Alongside it are the two free-energy coefficients beta and kappa.
+
+The output is the surface tension force, shape (3, res_x, res_y, res_z), one component per axis at each cell: o_f[c, x, y, z] is component c of the force at the cell (x, y, z), c = 0, 1, 2 for x, y, z.
+
+4. Interface
+
+Fill in the implementation in the single file surface_tension_phase_field_gen.cu and build it into the Python extension surface_tension_phase_field_gen.so with the provided xmake.lua. The file already defines the `SurfaceTensionPhaseField` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the scalar parameters in members, copies the input array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_surface_tension_phase_field.py, whose `run(folder, name)` builds an example input field and drives one compiled module, so you can call `run(".", "surface_tension_phase_field_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffer, which it may overwrite, and writes the result into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever intermediate fields the step needs, any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the force must be written into the output device buffer, from which `output()` copies it, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

@@ -1,0 +1,117 @@
+Implement the edge-edge continuous collision detection of a cloth simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_ccd_ee.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A cloth solver proposes a new position for every vertex and then has to find out whether the cloth passed through itself on the way there. A vertex driven through a triangle is one way that happens; two edges swinging through each other is the other, and it is the one no vertex-face query can see -- two pieces of fabric can cross scissor-fashion with no vertex of either ever entering a triangle of the other. This task asks, for every pair of edges of a mesh, whether they crossed during the step and when.
+
+Every vertex travels in a straight line from where it starts to where it is proposed to end, at a constant rate, over a step whose duration is taken as 1. Writing x for the start and y for the end, vertex i is at
+
+    p_i(t) = x_i + t * ( y_i - x_i )        for t in [0, 1]
+
+and the two endpoints of an edge move the same way.
+
+Two edges are coplanar exactly when the volume of the tetrahedron their four endpoints span is zero. For edges (p0, p1) and (q0, q1), all four moving,
+
+    A(t) = p1(t) - p0(t)
+    B(t) = q1(t) - q0(t)
+    C(t) = q0(t) - p0(t)
+
+    f(t)  =  C(t) . ( A(t) x B(t) )
+
+where x is the cross product. Every term is linear in t, so f is a cubic. It is worth writing its coefficients out, because computing them once is much cheaper than evaluating the triple product afresh at every t. Writing A0 and dA for the value at t = 0 and the change over the step, and likewise for B and C, then with
+
+    k0 = A0 x B0
+    k1 = A0 x dB  +  dA x B0
+    k2 = dA x dB
+
+the cubic f(t) = c0 + c1 t + c2 t^2 + c3 t^3 has
+
+    c0 = C0 . k0
+    c1 = C0 . k1  +  dC . k0
+    c2 = C0 . k2  +  dC . k1
+    c3 = dC . k2
+
+Note that this does not depend on which edge is written first. Exchanging the two swaps A with B and negates C, and the triple product is unchanged by that pair of changes: a pair of edges has one time of impact, not two, and it belongs to both of them.
+
+Stage 1, the crossings. The two edges become coplanar wherever f changes sign, so the roots of f in [0, 1] are wanted, in increasing order. They are found in two steps, and the procedure is part of the specification because the answer depends on it.
+
+First the interval is split where f turns. The derivative is the quadratic
+
+    g(t) = 3 c3 t^2 + 2 c2 t + c1
+
+and its roots in (0, 1) are the split points. Take them as follows: if c3 = 0 and c2 = 0 there are none; if c3 = 0 and c2 is not 0 there is the single root -c1 / (2 c2); otherwise, with
+
+    disc = 4 c2^2 - 12 c3 c1
+
+there are none when disc < 0, and otherwise, writing s for sqrt(disc) and
+
+    q = -( 2 c2 + s ) / 2   when c2 >= 0,        q = -( 2 c2 - s ) / 2   when c2 < 0
+
+the two roots are q / ( 3 c3 ) and, when q is not 0, c1 / q. Keep only those that lie strictly in (0, 1).
+
+Taking the sign of the square root from the sign of c2 is what makes that pair reliable, and it matters in two ways. It is the accurate arrangement: written the familiar way the two roots are ( -2 c2 -/+ s ) / ( 6 c3 ), and whichever of those has the subtraction loses digits whenever 12 c3 c1 is small next to 4 c2^2, while forming one root away from the cancellation and the other from the product of the two avoids it. It is also the arrangement that does not lose a root outright: with c1 = 0 and c2 negative the true roots are 0 and -2 c2 / ( 3 c3 ), and a fixed choice of sign can make q zero, which gives only the first of those and never finds the second.
+
+Sorting the split points together with 0 and 1 gives at most four points and at most three sub-intervals, and f is monotone on each.
+
+Then each sub-interval is examined in increasing order. For a sub-interval [lo, hi]:
+
+  - if f(lo) is exactly 0 the crossing is at lo;
+  - otherwise, if f(hi) is exactly 0 the crossing is at hi;
+  - otherwise, if f(lo) and f(hi) have the same sign there is no crossing in it;
+  - otherwise there is exactly one, and it is located by bisection: repeat exactly 30 times, taking m = ( lo + hi ) / 2, and replacing lo by m if f(m) has the same sign as f(lo) and hi by m otherwise. The crossing is then ( lo + hi ) / 2.
+
+Thirty halvings take a bracket of width 1 below the spacing of a float32 near 1, so the result is the same whatever an implementation does after that; the count is fixed so that it is the same for everyone.
+
+Stage 2, the inside test. Coplanar is not crossed: two edges can lie in a common plane with their lines meeting far beyond the end of either. At the crossing time t, with A, B and C at their values then,
+
+    n = A x B
+    s = ( ( C x B ) . n ) / ( n . n )
+    u = ( ( C x A ) . n ) / ( n . n )
+
+are the positions along the two edges at which their lines meet -- s measured along the first from p0, u along the second from q0 -- and they cross when both lie between 0 and 1 inclusive. A pair whose n . n is 0 at that moment has parallel edges, whose lines meet nowhere in particular, and that crossing fails the inside test.
+
+The crossings are taken in increasing order and the first one whose inside test passes is the pair's time of impact. A crossing that fails the test does not end the search: two edges can pass through a common plane wide of each other early in the step and cross later, and it is the later one that matters. If no crossing passes, the pair has no impact.
+
+Stage 3, what is not tested. Two edges that share a vertex are never tested against each other. Their four endpoints are only three distinct points, which span at most a plane, so the tetrahedron has zero volume at every instant however the two edges move -- the whole cubic vanishes identically and every notion of a crossing is meaningless. That holds whichever endpoints the two edges have in common, not only when it is the first of each. A real solver excludes those pairs by connectivity, and so does this task. Every other pair of edges of the mesh is tested.
+
+The answer wanted for each edge is the earliest time of impact it has with any other edge,
+
+    toi_e  =  min over all edges sharing no vertex with it  ( the time of impact of that pair )
+
+taking the minimum over only those pairs that have one. An edge with no impact at all reports 1, which is the end of the step: the step got that far without this edge crossing anything.
+
+2. Neighbourhood
+
+The mesh occupies a bounded region of space whose extent is deliberately not an input, since everything above is written in terms of two edges, so any implementation that needs to know where the cloth is can read it off the positions themselves -- the start and the end positions both, since everything moves during the step.
+
+Nothing in the specification prescribes how candidate pairs are found. Testing every edge against every other is correct and far too slow. What makes the search here different from a proximity query is that an edge is not a segment during the step but sweeps the surface between its two poses, so a structure that narrows the search has to bound where it travels and not only where it is. Both sides of the query are the same kind of object, and every pair is therefore found twice unless something is done about it -- once from each of its two edges. Whether that is worth avoiding, and how, is yours to decide, as long as every pair with an impact contributes to both of its edges.
+
+3. Mesh
+
+The input is the edges of a mesh, given at two instants:
+- par_x, shape (3, num_vertices), vertex positions at the start of the step
+- par_y, shape (3, num_vertices), proposed vertex positions at the end of the step
+- par_edge, shape (2, num_edges), int32, the two vertex indices of each edge
+
+par_x[c, i] is component c of vertex i's start position, c = 0, 1, 2 for x, y, z, and par_y the same for its end. par_edge[k, e] is endpoint k of edge e, an index into the vertices. Every index is in range, and the two endpoints of an edge are always two different vertices. The vertex count and the edge count are inferred from those shapes.
+
+The output is one value per edge:
+- o_toi, shape (num_edges,), the earliest time of impact of that edge, or 1 if it has none
+
+in the same edge order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file ccd_ee_gen.cu and build it into the Python extension ccd_ee_gen.so with the provided xmake.lua. The file already defines the `CcdEe` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_ccd_ee.py, whose `run(folder, name)` builds the benchmark's input mesh and drives one compiled module, so you can call `run(".", "ccd_ee_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex and edge counts. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire query. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the query must run inside `compute()`, on every call -- including whatever search structure the query needs and whatever it takes to find the extent of the mesh, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the times of impact must be written into the output device buffer, from which `output()` copies them, rather than saved to o_toi.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

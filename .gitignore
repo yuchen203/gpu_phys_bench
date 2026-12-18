@@ -1,0 +1,7 @@
+.xmake/
+__pycache__/
+tmp/
+log/
+*.npy
+*.so
+.env

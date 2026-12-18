@@ -1,0 +1,71 @@
+Implement the vorticity confinement step of a Position-Based Fluids (PBF) simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_vorticity_confinement_pbf.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+Smoothed particle hydrodynamics damps out the small rotational detail of a fluid: the velocity field it reconstructs is smoother than the one it should represent, and vortices decay faster than they physically would. Vorticity confinement puts that energy back. It measures the vorticity carried by each particle, finds the direction in which the strength of that vorticity increases, and applies a force that pushes each particle around its own vortex, sharpening the swirl instead of letting it diffuse away. The step reads the particle positions and velocities and produces new velocities; nothing else about the state changes, and the positions are left exactly as they were.
+
+Only one smoothing kernel is needed, the gradient of the spiky kernel. For the vector d = x_i - x_j with r = |d|, cut off at the radius h,
+
+    grad W(d) = -(45 / (pi * h^6)) * (h - r)^2 * (d / r)   for 0 < r <= h
+    grad W(d) = 0                                          otherwise
+
+The gradient is taken to be zero at r = 0, where d / r is undefined; a particle exerts no gradient on itself, so a particle contributes nothing to its own sums below. Two particles are neighbours when the distance between them is at most h.
+
+The step is two sweeps over the particles, in this order.
+
+Sweep 1, the vorticity. Every particle carries
+
+    omega_i = sum over neighbours j of  (v_i - v_j) x grad W(x_i - x_j)
+
+where x denotes the cross product and v_i is the particle's input velocity. This is the SPH estimate of the curl of the velocity field at the particle. Note the order of the difference: (v_i - v_j), not (v_j - v_i). The two differ by a sign, and with the sign reversed the vector is the negative of the curl, which points the confinement force the wrong way round. The factor of one over the density that usually stands in front of this sum is not written here; it is a positive constant that scales omega, and it has been folded into vort_eps below rather than carried as a separate input it could never be distinguished from.
+
+Sweep 2, the confinement force. The step needs the direction in which the vorticity gets stronger, which is the gradient of the magnitude |omega|. Estimated the same way,
+
+    eta_i = sum over neighbours j of  |omega_j| * grad W(x_i - x_j)
+
+where |omega_j| is the length of the neighbour's vorticity vector from sweep 1. Normalising gives the direction
+
+    N_i = eta_i / |eta_i|    when |eta_i| > 0
+    N_i = 0                  when |eta_i| = 0
+
+the second case being the one where the vorticity magnitude has no local gradient to follow, so there is no direction to push along and no force. Then each particle's velocity is updated by
+
+    v_i <- v_i + dt * vort_eps * ( N_i x omega_i )
+
+with the confinement strength vort_eps and the timestep dt given as inputs.
+
+The two sweeps are ordered, and the order is the whole point: every omega is computed from the input velocities, and only once every particle has one does any eta get formed, because eta_i reads the vorticity magnitudes of the neighbours. Nor may a velocity be overwritten before every omega has been formed, since omega must be built from the velocities the step started with. Folding the two sweeps into one pass would read vorticities that do not exist yet and is a different calculation.
+
+2. Domain and Neighbourhood
+
+The particles occupy a bounded region of space, and nothing in this step moves them: only velocities change, so there is no clamp, no wall treatment, and no boundary condition of any kind. The extent of that region is deliberately not an input: nothing in the scheme refers to it -- the kernel cutoff, both sweeps and the velocity update are written purely in terms of distances between particles -- and passing it in would only fix a choice that belongs to the implementation. An implementation that needs to know where the particles are can read it off the positions inside `compute()` (`allocate()` may not read the input; see section 4).
+
+Nothing in the specification prescribes how neighbours are found. Testing every pair is correct and far too slow; the usual approach is to bin the particles into a uniform grid, so that a particle's neighbours all lie in its own cell and the ones around it. The choice is yours as long as every pair within h of each other interacts.
+
+3. Particles
+
+The input is a set of particle positions and velocities:
+- par_p, shape (3, num_particles), particle positions
+- par_v, shape (3, num_particles), particle velocities
+
+The particle count is inferred from those shapes. Alongside them are the kernel radius h, the confinement strength vort_eps, and the timestep dt.
+
+A valid input has h > 0 and dt > 0.
+
+The output, o_v, is the particle velocities after the step, shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file vorticity_confinement_pbf_gen.cu and build it into the Python extension vorticity_confinement_pbf_gen.so with the provided xmake.lua. The file already defines the `VorticityConfinementPbf` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_vorticity_confinement_pbf.py, whose `run(folder, name)` builds the benchmark's input particles and drives one compiled module, so you can call `run(".", "vorticity_confinement_pbf_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever neighbour structure the step needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated velocities must be written into the output device buffer, from which `output()` copies them, rather than saved to o_v.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

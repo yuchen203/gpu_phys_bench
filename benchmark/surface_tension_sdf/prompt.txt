@@ -1,0 +1,84 @@
+Implement the surface tension force of a level-set fluid simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_surface_tension_sdf.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+Surface tension acts on a surface, but a grid solver has no surface to act on -- it has a field. The continuum surface force model resolves that by spreading the force over a narrow band of cells straddling the interface, in such a way that its integral across the band is the force the surface would have carried. The interface itself is given as a signed distance field phi, negative inside the liquid, positive outside, and zero on the surface. The step reads phi and produces the surface tension force per unit volume at every cell; phi is not modified.
+
+The force at a cell is built in four stages.
+
+Stage 1, the gradient and the normal. The gradient is taken with central differences,
+
+    dphi/dx [i,j,k] = ( phi[i+1,j,k] - phi[i-1,j,k] ) / (2 ds)
+
+and likewise along y and z, giving the vector g = grad phi. The unit normal is that gradient normalised,
+
+    n = g / |g|    when |g| > 1e-12
+    n = 0          when |g| <= 1e-12
+
+with |g| = sqrt(gx*gx + gy*gy + gz*gz). The threshold matters only where the central differences cancel -- where phi is flat, or on a ridge of a distance field such as the centre of a sphere, where the two neighbours along every axis hold the same value; it is there so that the normalisation never divides by zero.
+
+Stage 2, the curvature. The mean curvature is the divergence of that normal field, taken with the same central differences,
+
+    kappa [i,j,k] = ( n_x[i+1,j,k] - n_x[i-1,j,k] ) / (2 ds)
+                  + ( n_y[i,j+1,k] - n_y[i,j-1,k] ) / (2 ds)
+                  + ( n_z[i,j,k+1] - n_z[i,j,k-1] ) / (2 ds)
+
+Note what this asks for: the normal at each of the cell's six face-neighbours, and each of those is formed from its own gradient, so a single kappa depends on phi at nineteen distinct cells. n is a pure function of phi -- it reads nothing that this step writes -- so whether an implementation computes the normals into a field of their own first and then differences them, or recomputes each neighbour's normal on the fly from a wider stencil of phi, is a matter of how the arithmetic is arranged and not of what is computed. Both give the same answer, and choosing between them is part of the problem.
+
+Stage 3, the smeared delta. The band has half-width
+
+    eps = band * ds
+
+with band given as an input, in cells, and the force is distributed across it by
+
+    delta(phi) = ( 1 / (2 eps) ) * ( 1 + cos( pi * phi / eps ) )    for |phi| <= eps
+    delta(phi) = 0                                                   otherwise
+
+This is the usual cosine-smeared delta; it integrates to one across the band, which is what makes the spread-out force carry the same total as the surface force it stands for.
+
+Stage 4, the force. The surface tension force per unit volume is
+
+    f = - sigma * kappa * delta(phi) * n
+
+with the surface tension coefficient sigma given as an input. It is a vector: the three components share the one kappa and the one delta and differ only in the component of n.
+
+Two things about that expression are worth stating plainly, because both are easy to get backwards.
+
+The sign. Take a sphere of liquid of radius R, for which phi = r - R. Then g points outward, n = r_hat, and kappa = div r_hat = 2 / R, which is positive. The leading minus sign therefore puts f along -r_hat: surface tension pulls the drop inward, which is what surface tension does. An implementation with the sign reversed would blow a drop apart rather than hold it together, and nothing else about the calculation would look wrong.
+
+The band. delta is zero wherever |phi| > eps, so f is exactly zero at every cell outside the band, and the output must hold zero there. Only the cells within the band of the interface carry a force. Nothing in the specification says an implementation must evaluate the stencil anywhere else, and on a field where the interface is a thin surface through a large volume, most cells are not in the band.
+
+2. Grid Layout
+
+Uniform cell-centered grid of shape (res_x, res_y, res_z). Cell (i, j, k) is sampled at its centre, so in grid units its sample point is
+
+    (i + 0.5, j + 0.5, k + 0.5)
+
+and in physical units that times ds. There is no staggering: phi and all three force components share the one sample point per cell.
+
+Both central differences above reach outside the grid at the boundary cells. There, phi is extended by replication: an index below 0 reads the cell at 0, and an index at or above the resolution reads the last cell, along each axis independently. Stage 2 needs the normal at each face-neighbour, and at a boundary cell one of those neighbours lies one cell outside the grid. That normal is formed at the outside position itself, by the stage 1 formula applied to the replicated phi -- it is not the normal of the nearest in-range cell. Along the axis on which it lies outside, both of its central-difference reads replicate to the same boundary cell, so that component of its gradient is zero.
+
+3. Fields
+
+The input is the level set:
+- phi, shape (res_x, res_y, res_z), the signed distance field, negative inside the liquid
+
+The resolution is inferred from that shape. Alongside it are the physical domain length len_y, from which the grid spacing follows as ds = len_y / res_y with the x and z directions assumed to have the same spacing, the band half-width band in cells, and the surface tension coefficient sigma. A valid input has len_y > 0 and band > 0.
+
+The output o_f is the surface tension force per unit volume, shape (3, res_x, res_y, res_z), one component per axis at each cell centre, and zero at every cell outside the band.
+
+4. Interface
+
+Fill in the implementation in the single file surface_tension_sdf_gen.cu and build it into the Python extension surface_tension_sdf_gen.so with the provided xmake.lua. The file already defines the `SurfaceTensionSdf` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the scalar parameters in members, copies the input array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_surface_tension_sdf.py, whose `run(folder, name)` builds an example input field and drives one compiled module, so you can call `run(".", "surface_tension_sdf_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffer, which it may overwrite, and writes the result into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever auxiliary structure the step needs, whatever it takes to leave zeros outside the band, any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the force must be written into the output device buffer, from which `output()` copies it, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

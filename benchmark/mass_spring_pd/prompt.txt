@@ -1,0 +1,115 @@
+Implement one implicit integration step of a mass-spring system in CUDA, solved by projective dynamics, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_mass_spring_pd.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A mass-spring system is a set of particles joined in pairs by springs. Each spring pulls its two particles toward the separation it prefers. Nothing else acts on them: there is no gravity, no damping and no external force of any kind, so a particle is moved only by the springs it belongs to.
+
+Every particle carries the same mass, and it is taken to be one. The stiffness below is divided by the mass, and nothing else in the step has a scale of its own, so only the ratio of the stiffness to the mass ever affects the motion: the mass is not a separate input, and stiff is per unit mass.
+
+Spring s joins particles a_s and b_s and prefers the separation rest_len[s].
+
+The step is implicit. Writing x and v for the positions and velocities the step starts from, and
+
+    y = x + dt * v
+
+for the position the particles would reach if no force acted on them, the step looks for the positions that balance the pull of the springs against the inertia carrying the particles toward y. Projective dynamics reaches them by alternating two half-steps, each of which is easy on its own, rather than by linearising the whole problem at once.
+
+The idea is to give every spring a target vector of its own. A spring is happy when the separation of its two particles has length rest_len[s], and the set of vectors with that length is a sphere. So each spring s carries an auxiliary vector p_s constrained to that sphere, and the two half-steps take turns: one moves each p_s to the closest point of its sphere with the particles held fixed, the other moves the particles with every p_s held fixed.
+
+Start from x = y and repeat the following num_iters times. Write x_k for the positions at the start of iteration k, and x_(k-1) for those at the start of the one before it, with x_(-1) taken to be y.
+
+The local step. Every spring independently takes the point of its sphere closest to the separation it currently has. Writing
+
+    d = x_k[a_s] - x_k[b_s]        r = |d|
+
+that point is
+
+    p_s = rest_len[s] * d / r
+
+Nothing here couples one spring to another, and nothing carries over from the previous iteration: each p_s depends only on where the two particles are now. Where r is zero the direction d / r is undefined, and p_s is taken to be the zero vector.
+
+The global step. With every p_s now fixed, the particles want to move to the positions that best satisfy all of the springs at once together with the pull toward y. Those positions are the solution of a linear system whose matrix is
+
+    A = ( 1 / dt^2 ) * I  +  stiff * L
+
+with L the graph Laplacian of the spring network: a spring adds one to the diagonal of each of its two endpoints and subtracts one from the two entries coupling them. A is symmetric and positive definite, and the three coordinates do not mix -- the same scalar matrix over the particles applies to each of x, y and z separately.
+
+That system is not solved. The alternation above is itself a fixed point iteration, so the positions the global step is aiming at are not the answer either -- they are only the next guess -- and computing them accurately is wasted work. The global step instead advances the system by a single Jacobi sweep, which needs only the diagonal of A and one pass over the springs. Writing
+
+    diag[i] = 1 / dt^2  +  stiff * ( the number of springs particle i belongs to )
+
+the sweep is, for every particle i,
+
+    acc[i] = y[i] / dt^2
+           + stiff * ( sum over springs s with a_s = i of  (  p_s + x_k[b_s] )
+                     + sum over springs s with b_s = i of  ( -p_s + x_k[a_s] ) )
+
+    xJacobi[i] = acc[i] / diag[i]
+
+Divide here; do not build the reciprocals of diag once and multiply by them. The two are not interchangeable at this precision, and not for the usual reason. Most last-digit choices in this step wash out -- computing the projection with a reciprocal square root rather than a division, or letting the compiler contract multiplies and adds, each move the answer by less than the noise from the order the sums are accumulated in. A reciprocal of diag does not wash out: diag[i] is fixed for the whole step, so the error in rounding 1 / diag[i] is a fixed relative bias on particle i, applied again in the same direction by every one of the num_iters iterations. It would not move the fixed point -- that of x <- x + ( b - A x ) / diag is A x = b whatever diag is -- but the step stops after num_iters iterations, well short of the fixed point, so the result depends on the path the iteration takes, and a bias repeated in the same direction at every iteration accumulates along that path rather than averaging away. The division costs one instruction per particle per iteration against the whole cost of the sweep, so there is nothing to be gained by avoiding it.
+
+This is where the method earns its keep, and it is worth being explicit about why. A is built from the spring list, the stiffness and the timestep, and from nothing else: it does not depend on the positions, so it does not change between iterations, and it does not depend on the p_s the local step just produced -- those enter only through acc. Its diagonal, and anything else an implementation wants to build from it, can therefore be built once before the first iteration and reused by every one of them. And because a single sweep replaces a linear solve, an iteration costs one pass over the springs, with no inner iteration, no inner products and no convergence test to synchronise on.
+
+A plain Jacobi sweep converges slowly, so the sweep is accelerated. Two numbers are applied to it, in this order. First an under-relaxation by relax,
+
+    xRelaxed[i] = x_k[i] + relax * ( xJacobi[i] - x_k[i] )
+
+and then a Chebyshev semi-iterative weighting against the iteration before last,
+
+    x_(k+1)[i] = omega_k * ( xRelaxed[i] - x_(k-1)[i] ) + x_(k-1)[i]
+
+where omega_k follows the recurrence
+
+    omega_k = 1                              for k < cheb_start
+    omega_k = 2 / ( 2 - rho^2 )              for k = cheb_start
+    omega_k = 4 / ( 4 - rho^2 * omega_(k-1) )  for k > cheb_start
+
+The first few iterations are therefore plain Jacobi, which lets the iteration settle before the acceleration is switched on; cheb_start says how many. rho is the spectral radius of the Jacobi iteration and is given as an input rather than estimated, so that every implementation weights the iteration identically.
+
+After the last iteration report
+
+    x   and   v = ( x - x_start ) / dt
+
+where x_start is the position the step began with. Here v is the velocity implied by the positions the iteration actually reached.
+
+The number of iterations is fixed and given, and it is part of the answer rather than a matter of convergence. Running more of them would move the result: the alternation converges, but only linearly even with the acceleration, and num_iters iterations is what the step is defined to be.
+
+Everything an iteration computes reads the state that iteration began with. No particle's position may be overwritten while any of that still remains to be formed from it, and in particular the sweep above gathers x_k, not positions some other particle has already had updated.
+
+Nothing prescribes the order in which the terms of any sum are accumulated, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Springs
+
+The springs are given as a list, in no particular order:
+- spring, shape (2, num_springs), int32, the two particle indices of each spring
+- rest_len, shape (num_springs,), float32, the preferred separation of each spring
+
+spring[0, s] and spring[1, s] are a_s and b_s. They are always two different particles, so no spring joins a particle to itself. Every index is in range, and every rest_len[s] is positive. A particle may belong to any number of springs, including none, and the number varies from particle to particle.
+
+Nothing about the ordering of the list is promised or required. Springs that share a particle may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the springs are gathered onto the particles; that choice is yours.
+
+3. Particles
+
+The input is a set of particle positions and velocities:
+- par_x, shape (3, num_particles), particle positions
+- par_v, shape (3, num_particles), particle velocities
+
+The particle count is inferred from those shapes, and the spring count from the shapes in section 2. Alongside them are the stiffness stiff, the timestep dt, the iteration count num_iters, the spectral radius rho, the under-relaxation factor relax, and cheb_start, the iteration at which the Chebyshev weighting begins. stiff and dt are positive, num_iters is at least 1, rho lies in [0, 1), relax lies in (0, 1], and cheb_start is at least 0.
+
+The output is the particle positions o_x and velocities o_v after the step, each float32 of shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file mass_spring_pd_gen.cu and build it into the Python extension mass_spring_pd_gen.so with the provided xmake.lua. The file already defines the `MassSpringPd` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_mass_spring_pd.py, whose `run(folder, name)` builds the benchmark's input system and drives one compiled module, so you can call `run(".", "mass_spring_pd_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle and spring counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever structure the spring gathering needs, whatever is built once from the matrix, every one of the num_iters iterations, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

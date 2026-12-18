@@ -1,0 +1,162 @@
+Implement one implicit integration step of a finite-element elastic solid in CUDA, solved by Newton's method, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_fem_newtonian_implicit.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The solid is a tetrahedral mesh. Its vertices carry the positions and velocities; its tetrahedra carry the material. Each tetrahedron compares the shape it currently has with the shape it had when the solid was undeformed, and pushes back on its four vertices according to how far the two differ. Nothing else acts on them: there is no gravity, no damping and no external force of any kind, so a vertex is moved only by the tetrahedra it belongs to. One step advances the vertices under those forces, evaluated not where the vertices are now but where the step is trying to put them.
+
+The deformation. Tetrahedron t has vertices i0, i1, i2, i3. Write Xr for the rest positions and x for the current ones, and build the two three-by-three matrices whose *columns* are the three edges leaving the first vertex,
+
+    Dm = [ Xr[i1] - Xr[i0] ,  Xr[i2] - Xr[i0] ,  Xr[i3] - Xr[i0] ]
+    Ds = [ x[i1] - x[i0] ,  x[i2] - x[i0] ,  x[i3] - x[i0] ]
+
+Dm describes the tetrahedron at rest and Ds describes it now, so the linear map carrying one to the other is the deformation gradient
+
+    F = Ds * Dm^-1
+
+It is exactly the identity when the tetrahedron has not deformed, and it is unchanged by translating the mesh -- a uniform motion x = A Xr + b of the whole mesh gives F = A in every element. Write B for Dm^-1 and
+
+    vol = det(Dm) / 6
+
+for the rest volume, which is the volume of the tetrahedron before it deformed. The rest tetrahedra are given positively oriented, so det(Dm) is positive and so is vol.
+
+The material. The energy stored in a deformed tetrahedron is vol times a density that depends only on F. The model is compressible Neo-Hookean. Writing
+
+    J = det(F)
+
+for the volume ratio -- how much the element has swollen or shrunk, and one when it has kept its volume -- and
+
+    I1 = sum of the squares of the entries of F
+
+the density is
+
+    psi(F) = ( mu / 2 ) * ( I1 - 3 )  -  mu * log(J)  +  ( lambda / 2 ) * ( log(J) )^2
+
+with mu and lambda the two Lame parameters, given as inputs. The first term resists deformation of any kind; the other two resist a change of volume. Together they make both psi and its derivative vanish at F = I, so an undeformed element stores no energy and pushes on nothing.
+
+The stress is the derivative of psi with respect to F,
+
+    P = mu * ( F - F^-T )  +  lambda * log(J) * F^-T
+
+The logarithm and the inverse are the substance of the model rather than an inconvenience in it. psi is defined only for J > 0 and grows without bound as J falls to zero, which is precisely what stops an element being crushed through itself -- a polynomial model has no such barrier. The input has no inverted or degenerate tetrahedron, so J is positive in every element at the start of the step.
+
+Both J and F^-T come out of the same three cross products, and an implementation may prefer that to inverting a matrix. Writing f0, f1 and f2 for the columns of F, the matrix whose columns are
+
+    f1 x f2 ,  f2 x f0 ,  f0 x f1
+
+is the cofactor matrix of F, and it is exactly J * F^-T; dotting its first column with f0 gives J. So
+
+    P = mu * F  +  ( lambda * log(J) - mu ) * cof(F) / J
+
+is the same stress with one division in place of a matrix inversion. Either route is acceptable. They are the same expression and differ only in rounding; what decides the answer is the stopping criterion below, not the route taken to it.
+
+The forces. The force a tetrahedron applies to its vertices is the derivative of its stored energy with respect to their positions, negated. Collecting the three that belong to i1, i2 and i3 as the columns of
+
+    H = - vol * P * B^T
+
+the forces are
+
+    f[i1] += column 0 of H        f[i2] += column 1 of H        f[i3] += column 2 of H
+    f[i0] += -( column 0 + column 1 + column 2 )
+
+and every vertex's force is the sum of the contributions of the tetrahedra it belongs to. The first vertex takes the negative of the other three by construction, so a tetrahedron applies no net force and no net torque.
+
+The mass. The vertices carry a lumped mass: each tetrahedron gives a quarter of its own mass to each of its four vertices, so
+
+    m[i] = sum over tetrahedra t containing i of  rho * vol(t) / 4
+
+with rho the density, given as an input. The masses are not equal from vertex to vertex, and every vertex belongs to at least one tetrahedron, so every mass is positive.
+
+The step is implicit. Writing x and v for the positions and velocities the step starts from, and X and V for the ones it produces, backward Euler asks that
+
+    X = x + dt * V
+    V = v + dt * f(X) / m
+
+with the timestep dt given as an input. What makes this implicit, and the reason it needs solving at all, is that the forces are evaluated at the positions the step is trying to find rather than the ones it starts from. Eliminating V between the two lines leaves a single condition on X alone. Writing
+
+    y = x + dt * v
+
+for the position the vertices would reach if no force acted on them, that condition is, for every vertex i,
+
+    g(X)[i] = m[i] * ( X[i] - y[i] ) / dt^2  -  f(X)[i]  =  0
+
+That residual is the gradient of
+
+    E(X) = sum over vertices i of  m[i] * |X[i] - y[i]|^2 / ( 2 dt^2 )
+         + sum over tetrahedra t of  vol(t) * psi( F(t) )
+
+the inertia of getting from y to X plus the energy the deformation stores, which is worth knowing because it gives a quantity that decreases as the iteration proceeds.
+
+Solve g(X) = 0 with Newton's method, starting from X = y. Each iteration forms the residual, solves
+
+    Jg(X) * delta = -g(X)
+
+for a correction, and moves X toward X + delta. Jg is the Jacobian of g, written Jg to keep it apart from J = det(F). It is most useful as the operation it performs on a direction w rather than as a stored matrix, and that operation is assembled exactly as the forces are with one substitution. For each tetrahedron, build the edge matrix of w as Ds is built from x,
+
+    dDs = [ w[i1] - w[i0] ,  w[i2] - w[i0] ,  w[i3] - w[i0] ]        dF = dDs * B
+
+and form the stress differential
+
+    dP = mu * dF  +  ( mu - lambda * log(J) ) * F^-T * dF^T * F^-T
+                  +  lambda * trace( F^-1 * dF ) * F^-T
+
+with F, J and B those of the current X. Then
+
+    dH = - vol * dP * B^T
+
+and scattering the columns of dH to i1, i2 and i3 with the negative sum to i0, exactly as the columns of H are scattered, gives the elastic part of the product. The whole Jacobian applied to w is
+
+    (Jg w)[i] = m[i] * w[i] / dt^2  -  ( the scatter of dH )[i]
+
+One hazard is worth naming, because this material has it and a polynomial one does not. psi carries a log(J) and is defined only where J is positive, and nothing about a Newton correction respects that: a step long enough to carry an element through inversion leaves every quantity after it a logarithm of a negative number, and the iteration does not recover. Whether it happens depends on how far the step reaches -- it is a real failure of an undamped Newton iteration on this energy at a large enough timestep, or a fine enough tolerance on the inner solve, and it is why implicit solvers for this material are globalised. Shortening the step until the energy E above decreases, which also rejects any step that inverts an element, is the usual safeguard and the simplest. Whether one is needed for a given input is for the implementation to determine and not something to assume either way; what is required is only that the answer satisfies the criterion below.
+
+The same is true of the rest of the solve. The Jacobian may be modified, the linear system may be solved to whatever accuracy is convenient by whatever method, and the iteration may be globalised however suits: an inexact delta changes the route rather than the destination.
+
+Iterate until the residual has fallen by the factor tol given as an input, that is until
+
+    |g(X)|_2  <=  tol * |g(y)|_2
+
+measuring g(y), the residual at the starting point, once at the outset. The criterion applies to the X that is reported: g evaluated afresh at that X, with the forces recomputed there, and not a residual carried along or updated incrementally by the iteration. Then report
+
+    X   and   V = ( X - x ) / dt
+
+V is the velocity the positions actually reached imply, and it is the one to report. Note that it is not interchangeable with the backward Euler line V = v + dt f(X)/m: the two are the same quantity only where g(X) is exactly zero, and an iteration that stops at a tolerance leaves them differing by dt times the residual it stopped at. That is far larger than any rounding, so the two are different answers and the first is the one asked for.
+
+The input is such that the iteration converges. The mesh the step starts from has no inverted element; neither does the free-flight position y the iteration begins at, nor the X it is looking for.
+
+Nothing prescribes the order in which the forces on a vertex, the masses, or the terms of any inner product are summed, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Tetrahedra
+
+The mesh is given as a list of tetrahedra, in no particular order:
+- tet, shape (4, num_tets), int32, the four vertex indices of each tetrahedron
+
+tet[0, t], tet[1, t], tet[2, t] and tet[3, t] are i0, i1, i2 and i3. The four are always four different vertices, every index is in range, and no tetrahedron is degenerate: det(Dm) is strictly positive for every one of them. The same holds of the deformed mesh the step starts from -- det(Ds), and so J, is strictly positive in every element -- so the logarithm in section 1 is always taken of a positive number. Every vertex belongs to at least one tetrahedron.
+
+Nothing about the ordering of the list is promised or required. Tetrahedra that share a vertex, an edge or a face may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the forces and masses are gathered onto the vertices; that choice is yours.
+
+3. Vertices
+
+The input is a set of vertex positions, velocities and rest positions:
+- par_x, shape (3, num_verts), current vertex positions
+- par_v, shape (3, num_verts), vertex velocities
+- par_rest, shape (3, num_verts), rest vertex positions
+
+The vertex count is inferred from those shapes, and the tetrahedron count from the shape in section 2. Alongside them are the density rho, the Lame parameters mu and lam, the timestep dt, and the convergence tolerance tol. rho, mu, lam and dt are positive, and tol lies strictly between 0 and 1.
+
+The output is the vertex positions o_x and velocities o_v after the step, each float32 of shape (3, num_verts), in the same vertex order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file fem_newtonian_implicit_gen.cu and build it into the Python extension fem_newtonian_implicit_gen.so with the provided xmake.lua. The file already defines the `FemNewtonianImplicit` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_fem_newtonian_implicit.py, whose `run(folder, name)` builds the benchmark's input mesh and drives one compiled module, so you can call `run(".", "fem_newtonian_implicit_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex and tetrahedron counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever structure the force gathering needs, whatever is derived from the rest shape, every Newton and inner solver iteration, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

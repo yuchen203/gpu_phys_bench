@@ -1,0 +1,67 @@
+Implement a grid-to-particle (G2P) transfer for an APIC fluid simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_g2p_apic.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+- Use a linear kernel in all three dimensions. Each particle interpolates from a 2x2x2 stencil of neighboring grid nodes. Compute the interpolation weights yourself, in FP32. The texture unit's linear filtering is not an implementation of this: it carries the interpolation weight in eight fractional bits, so a sample can be wrong by 2^-9 of the difference between neighbouring values -- far above the FP32 rounding of the interpolation itself, and invisible to a constant field, which any weights summing to one reproduce exactly.
+
+- A particle takes two things off the grid. The first is its velocity, interpolated in the ordinary way:
+
+    v_p = sum over the stencil of  w * v_node
+
+  There is no blend with the particle's incoming velocity and no second grid: APIC does not need them, because the affine state below carries the detail that a plain PIC transfer loses and that FLIP recovers by differencing.
+
+- The second is the affine state B, a 3x3 matrix per particle, the same sum weighted by where each node sits relative to the particle:
+
+    B_p = sum over the stencil of  w * v_node * ( x_node - x_p )^T
+
+  the displacement running from the particle to the node and being in physical units, so that B has the units of a velocity times a length. Written out per entry, row r and column d of B is
+
+    B[r][d] = sum of  w * v_node^r * ( x_node - x_p )_d
+
+- Each velocity component is interpolated from its own face-centered field, so the three components are read from three different sets of nodes. That carries into B as well, and it is the part worth being careful about: row r of B is built entirely from field r -- field r's weights, field r's node velocities, and the displacements to field r's nodes. One particle therefore uses three different stencils and three different sets of displacements, one per row.
+
+- The transfer stops at B. A solver goes on to form the affine matrix C = B D^-1 that the particle-to-grid half consumes, but D is a property of the interpolation kernel rather than of the transfer, and for a linear kernel it is neither constant nor the same for all three rows: D is diagonal with entry d equal to ds^2 * f_d * (1 - f_d), where f_d is how far the particle sits across its cell along axis d in that row's own field -- so it varies from particle to particle, differs between the rows, and vanishes when a particle lies on one of that row's field's node planes perpendicular to axis d. What to do about that is the solver's business and not this transfer's.
+
+2. Grid Layout
+
+Use a MAC grid (staggered grid):
+- u_x: stored on x-faces, shape (res_x+1, res_y, res_z)
+- u_y: stored on y-faces, shape (res_x, res_y+1, res_z)
+- u_z: stored on z-faces, shape (res_x, res_y, res_z+1)
+
+The cell resolution (res_x, res_y, res_z) is inferred from these shapes. Every one of these arrays is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (x, y) run contiguously in memory over z. The caller passes the grid in as u_x, u_y and u_z in this layout. The staggered offsets of each face-centered field are:
+- u_x offset (0.0, 0.5, 0.5)
+- u_y offset (0.5, 0.0, 0.5)
+- u_z offset (0.5, 0.5, 0.0)
+When sampling a velocity component at a grid-unit position, apply that
+field's own offset to the query point before interpolation. Node (i, j, k) of
+u_x therefore sits at grid-unit position (i, j + 0.5, k + 0.5), and at ds times
+that in physical units; likewise for the other two fields with their own
+offsets. Those are the x_node the displacements in B are measured to.
+
+3. Particles
+
+The input is a set of particles, each carrying a position:
+- par_p, shape (3, num_particles), particle positions in physical units
+
+The particle count is inferred from that shape. The physical domain length len_y comes alongside it, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. Particle positions are in physical units, so dividing by ds puts them in grid units. Valid inputs keep every particle more than half a cell from every face of the domain -- in grid units, each coordinate lies strictly between 0.5 and that axis's resolution minus 0.5 -- so every particle's 2x2x2 stencil lies inside each field's grid. Valid inputs also have len_y > 0.
+
+The output is two arrays:
+- o_u, shape (3, num_particles), the interpolated particle velocity
+- o_b, shape (3, 3, num_particles), the affine state, o_b[r, d, n] being row r and column d of particle n's matrix
+
+4. Interface
+
+Fill in the implementation in the single file g2p_apic_gen.cu and build it into the Python extension g2p_apic_gen.so with the provided xmake.lua. The file already defines the `G2pApic` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds and how a particle position maps to each field's nodes -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_g2p_apic.py, whose `run(folder, name)` builds the benchmark's input particles and grid and drives one compiled module, so you can call `run(".", "g2p_apic_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count, the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire transfer. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the transfer must run inside `compute()`, on every call -- including every kernel launch and any GPU computation, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the results must be written into the output device buffers, from which `output()` copies them, rather than saved to o_u.npy, o_b.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

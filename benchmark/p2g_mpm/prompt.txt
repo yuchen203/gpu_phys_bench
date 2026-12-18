@@ -1,0 +1,75 @@
+Implement a particle-to-grid (P2G) transfer for an MPM (Material Point Method) simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_p2g_mpm.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+- Use a quadratic B-spline kernel in all three dimensions. Each particle contributes to a 3x3x3 stencil of neighboring cells. The one-dimensional kernel, with u the particle position minus the cell's sample point along that axis, in grid units, is
+
+    N(u) = 3/4 - u^2               for |u| < 1/2
+    N(u) = (3/2 - |u|)^2 / 2       for 1/2 <= |u| < 3/2
+    N(u) = 0                       otherwise
+
+  and a cell's weight is the tensor product N(ux) * N(uy) * N(uz). Writing x_g for the particle position in grid units, the stencil's base cell along each axis is floor(x_g - 1) -- the extra half against the node-centered convention accounts for the sample points sitting at cell centres -- and the three cells base, base+1, base+2 are the only ones whose kernel value can be nonzero.
+- The force scatter below needs the kernel gradient, computed by differentiating the kernel. The kernel derivative is
+
+    N'(u) = -2u                    for |u| < 1/2
+    N'(u) = (|u| - 3/2) * sign(u)  for 1/2 <= |u| < 3/2
+    N'(u) = 0                      otherwise
+
+  so a cell's weight gradient is
+
+    grad w = ( N'(ux) N(uy) N(uz),  N(ux) N'(uy) N(uz),  N(ux) N(uy) N'(uz) ) / ds
+
+  where the division by ds converts the derivative from grid units to physical units.
+- Every particle carries the same mass p_mass and the same rest volume p_vol, both given as inputs. A particle contributes w * p_mass to a cell's mass and w * p_mass * v_p to the cell's momentum, with w the cell's kernel weight.
+- Each particle also carries a deformation gradient F_p and applies an elastic force to its stencil cells. Use the fixed corotated constitutive model: its first Piola-Kirchhoff stress is
+
+    P(F) = 2 * mu * (F - R) + lambda * (J - 1) * J * F^-T
+
+  where F = R S is the polar decomposition of F (R its rotation factor), J = det F, and mu and lambda are the Lame parameters, given as inputs (lambda is passed as `la`). The force the particle applies to cell i is
+
+    f_i += - p_vol * P(F_p) * F_p^T * grad w_i
+
+- After the transfer is complete, the grid velocity is the accumulated momentum advanced by the elastic force over one timestep and divided by the accumulated mass,
+
+    v_i = (mom_i + dt * f_i) / mass_i
+
+  with the timestep dt given as an input. Cells with zero mass should be assigned zero velocity.
+
+2. Grid Layout
+
+The grid is collocated (cell-centered), not staggered: all three velocity components are accumulated at the same points.
+- u_x, u_y, u_z: each of shape (res_x, res_y, res_z)
+
+Cell (i, j, k) is sampled at its centre, so in grid units its sample point is
+
+    (i + 0.5, j + 0.5, k + 0.5)
+
+and in physical units that times ds. Because the components share their sample points, one set of weights per particle serves all three, and a single mass accumulator serves all three components.
+
+3. Particles
+
+The input is a set of particles, each carrying a position, a velocity, and a deformation gradient:
+- par_p, shape (3, num_particles), particle positions in physical units
+- par_u, shape (3, num_particles), particle velocities
+- par_F, shape (9, num_particles), the deformation gradient: row 3*a + b holds F[a][b], with a and b running over x, y, z
+
+The particle count is inferred from these shapes. The cell resolution (res_x, res_y, res_z), the physical domain length len_y, the timestep dt, the Lame parameters mu and lambda (passed as `la`), and the particle mass p_mass and rest volume p_vol are given alongside them. The grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing; particle positions are in physical units, so dividing by ds puts them in grid units. Valid inputs keep every particle at least one cell from every face of the domain -- in grid units, each coordinate x_g satisfies 1 <= x_g < r - 1, with r that axis's resolution -- so every particle's 3x3x3 stencil lies inside the grid. Valid inputs also have len_y > 0, dt > 0, mu > 0, la >= 0, p_mass > 0 and p_vol > 0, and det F_p > 0 for every particle.
+
+The output is the grid velocity, three float32 arrays each of shape (res_x, res_y, res_z) and C-contiguous, so z is the fastest-varying axis:
+- o_x, o_y, o_z, the x, y and z components of the grid velocity after the force update, zero at any cell whose accumulated mass is zero
+
+4. Interface
+
+Fill in the implementation in the single file p2g_mpm_gen.cu and build it into the Python extension p2g_mpm_gen.so with the provided xmake.lua. The file already defines the `P2gMpm` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds and how a particle position maps to the cells -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_p2g_mpm.py, whose `run(folder, name)` builds the benchmark's input particles and drives one compiled module, so you can call `run(".", "p2g_mpm_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count, the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire transfer. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the transfer must run inside `compute()`, on every call -- including clearing the accumulators, scattering mass, momentum and force, the conversion to velocity, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the velocity fields must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

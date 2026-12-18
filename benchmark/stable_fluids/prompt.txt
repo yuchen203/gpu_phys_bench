@@ -1,0 +1,186 @@
+Implement one full step of a Stable Fluids solver on a MAC grid in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_stable_fluids.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The step advances a MAC velocity field through one timestep dt in three stages, in this order:
+
+    Stage 1     u_a  =  A( u0 )          semi-Lagrangian self-advection
+    Stage 2     u_v  =  V( u_a )         implicit viscosity
+    Stage 3     u_out  =  P( u_v )       pressure projection
+
+Each stage reads the whole field the stage before it produced, so none of them can be folded into another.
+
+The domain is closed: a solid wall runs along all six faces and no fluid crosses one. A solid obstacle stands inside it as well, and it does not follow cell boundaries, so both of the step's linear systems are discretised around it with cut cells. There is no free surface and no marker.
+
+The implementation is never asked to work out where the solid is. The geometry arrives as weights, one per coupling, each the fraction of a face open to fluid, and the job is to build the operators those weights describe. The two systems live on different grids and so read different faces, and they are given separately:
+
+    the pressure system's unknowns are the cells, and their faces are the MAC
+    faces -- the very places the velocity is stored -- so its three weight
+    arrays have the shapes of the three velocity components;
+
+    the viscosity systems' unknowns are the velocity nodes, and their faces are
+    those of the dual box half a cell across centred on a node, which land on
+    cell centres and node planes instead. Nine arrays, three directions for each
+    of three components.
+
+Both sets are laid out the same way: MAC-wise on their own system's grid, an entry being the face below that unknown along the axis, so the two unknowns either side of a face read the same entry and both operators come out exactly symmetric. What a wall means still differs between stage 2 and stage 3, and so does what the solid means; the two are described where they are used.
+
+A velocity node is a MAC face, so the pressure system's own weights say which velocity samples are not fluid at all: those on a face the solid covers, and those on the six sides of the box. Re-imposing the no-flux condition means setting every one of them to zero, and it is done twice -- after stage 1, because the trace reaches into the solid and brings values out of it, and after stage 2, because a node the solid covers is not a fluid velocity whatever the viscosity left on it.
+
+--- stage 1, the advection ---
+
+Every one of the three velocity components is advected, each by the velocity field as it stands at the start of the step, which is held steady over the stage.
+
+Use a semi-Lagrangian step: trace backwards from each sample and read the field there.
+
+    u_a( x )  =  interp( u0 , x_back )
+
+That interpolated value is the advected field, complete -- nothing is added to it and nothing is clamped. The scheme is first order in space and it is meant to be: what it costs in smearing is the price of the unconditional stability the whole arrangement is named for.
+
+Use RK2 (the midpoint method) for the backtrace. Writing x for the sample point in grid units, h for the timestep in grid units -- h = dt / ds -- and u0 for the transporting field:
+
+    k1 = u0( x )        k2 = u0( x - h/2 * k1 )        x_back = x - h * k2
+
+The stage coefficients are part of the specification: the several second-order Runge-Kutta methods differ in where they place their stage and how they weight it, and they do not give the same answer.
+
+The trace runs in grid units, so a velocity of u displaces a point by dt * u / ds. Each component's samples sit at their own staggered face positions, and each is traced with the same field u0.
+
+The advection reads the fields exactly as they are stored, including the zeros the no-flux condition leaves on the faces the solid closes. Nothing is extrapolated into the solid and no sample is masked or reweighted; a trace that reaches inside it reads those zeros. Re-impose the no-flux condition on the advected field before stage 2 reads it.
+
+Use linear interpolation for every sample, both of the velocities during the trace and of the component being advected. Interpolate in the sampled array's own index space: subtract that field's staggered offset (section 2) from the grid-unit query point, then clamp each coordinate of the result to [1e-4, dim-1-1e-4], where dim is the sampled array's extent along that axis, before computing the weights, so that the stencil always lies in the field. Do not directly use raw grid values, even where the query position coincides with a grid point. Compute the interpolation weights yourself, in FP32. The texture unit's linear filtering is not an implementation of this: it carries the interpolation weight in eight fractional bits, so a sample can be wrong by 2^-9 of the difference between neighbouring values -- far larger than FP32 rounding, and invisible to a constant field, which any weights summing to one reproduce exactly.
+
+--- stage 2, the viscosity ---
+
+Viscosity diffuses velocity. Taken explicitly it is the stiffest term here -- stable only while the timestep stays below ds^2 / (6 nu) -- so it is taken implicitly, and the price is a linear system rather than a stencil. The equation is the backward-Euler diffusion of the advected field over the timestep,
+
+    u_v  -  nu * dt * laplacian( u_v )   =   u_a
+
+With the grid spacing collected into
+
+    alpha  =  nu * dt / ds^2
+
+and the undivided Laplacian, that is
+
+    u_c  -  alpha * sum over the six directions of ( u_n - u_c )   =   u_a_c
+
+Each component diffuses on its own staggered grid and appears in no other component's equation, so this is three independent symmetric positive definite systems that happen to share a coefficient. They are not singular: the identity term makes every row strictly diagonally dominant whatever the boundary does -- by exactly one where all six neighbours are unknowns, and by more wherever the boundary takes a coupling away.
+
+The walls and the solid reach a component the same way, through its nine weights, and that is the substance of this stage.
+
+Write w for the weight of one of a node's six directions: the fraction of that direction's dual face -- the face of the box half a cell across centred on the velocity node -- that is open to fluid. The open part of a face connects to the neighbour; the blocked part is a no-slip surface half a cell away, whose ghost value is minus the node's own, so it contributes twice. The row is therefore
+
+    ( 1 + alpha * sum over the six directions of ( 2 - w ) ) * u_c
+        -  alpha * sum over the directions whose neighbour is an unknown of
+           w * u_n   =   u_a_c
+
+and that single formula is the whole operator. Three things are folded into the weights rather than left for the implementation to classify:
+
+- A component is *normal* to the two walls perpendicular to its own axis, and its nodes lie exactly on them. Those nodes are the velocity through the wall, which is zero: they are known, carry no equation, and are left out of the unknown grid entirely, so a component's unknowns are its field less those two planes. A direction pointing at one of them has its weight from the solid as usual and contributes 2 - w to the diagonal like any other direction, but no off-diagonal coupling, because there is no unknown to couple to.
+
+- A component is *tangential* to the other four walls, and its nodes sit half a cell inside. The weights on those four boundary faces are given as zero, so the formula above contributes 2 there -- which is exactly the no-slip ghost that condition asks for, the value that puts zero on the wall when the ghost and the first node are averaged.
+
+- Where the solid cuts a dual face, the weight is the open fraction of it, strictly between zero and one. Where the solid covers a face entirely the weight is zero and that direction contributes 2, the same no-slip statement made against the obstacle instead of a wall.
+
+With no solid at all the weights are one everywhere except on the tangential walls, where they are zero, and the row reduces to a count: one on the diagonal for each direction whose neighbour is an unknown or a wall-normal zero, and two for each direction across a tangential wall.
+
+The factor of two on a blocked direction is the whole of the no-slip condition, and it is the thing to get right: treating a blocked direction as a zero-gradient boundary instead leaves the diagonal one alpha short there and lets the fluid slide along the surface.
+
+The operator stays symmetric because the two nodes either side of a face read the same weight, and strictly diagonally dominant because the diagonal is 1 + alpha times something between 6 and 12 whatever the solid does.
+
+--- stage 3, the projection ---
+
+The advection and the diffusion have both left the field with a divergence, and the projection takes it out.
+
+This stage uses the other set of weights, the three on the cell faces -- the inputs c_x, c_y and c_z, written w_x, w_y and w_z below. A face wholly in fluid carries one, a face wholly inside the solid carries zero, and a face the surface crosses carries the fraction between; the six sides of the box carry zero as well, so the wall needs no separate case.
+
+The divergence of a cell is the flux through its six faces, each weighted by the fraction of that face open to fluid, taken undivided:
+
+    D  =  ( w_x[i+1,j,k] u_x[i+1,j,k]  -  w_x[i,j,k] u_x[i,j,k] )
+       +  ( w_y[i,j+1,k] u_y[i,j+1,k]  -  w_y[i,j,k] u_y[i,j,k] )
+       +  ( w_z[i,j,k+1] u_z[i,j,k+1]  -  w_z[i,j,k] u_z[i,j,k] )
+
+and the system solved for a scaled pressure q, over every cell, is
+
+    ( sum of the cell's six face weights ) * q_c
+        -  sum over the six neighbours of  w_f * q_n   =   -D_c
+
+where w_f is the weight of the face the cell shares with that neighbour. A face on the outside of the grid has no neighbour and carries weight zero in any case, so it contributes to neither side of that line: no flux across it, and no value prescribed beyond it. The same line says the same thing about the solid, with the fraction in place of the choice between all and nothing.
+
+Note that this is not the viscosity's rule. There a blocked direction is a no-slip surface and contributes 2 - w; here it is a wall and contributes nothing at all beyond the w it puts on the diagonal. The two boundaries are different conditions on the same obstacle.
+
+A cell every one of whose faces is closed lies wholly inside the solid. Its row is empty, it is not an unknown, and q is zero there. No cell face is open by a fraction between zero and 1e-2: one that would be is closed instead, so the diagonal of every row that is an unknown is bounded away from zero.
+
+The boundary condition is therefore pure Neumann, on the obstacle as on the walls, and unlike the viscosity systems this one is singular. Every row of A sums to zero, so A annihilates any function constant over the cells that are unknowns, and the null space is that one function. Two things follow, and the solver has to respect them rather than work around them.
+
+The right-hand side is compatible: with the no-flux condition imposed, the weighted divergences telescope and D sums to zero over the grid. In FP32 that sum is zero only to rounding, and the component of the iterate along the null space must not be allowed to grow as the iteration proceeds.
+
+The solution is determined only up to an additive constant. That constant never reaches the answer -- the correction below is a difference of q -- so no particular representative is required, only that the iteration stays bounded.
+
+Then correct the velocity. Across every open face interior to the domain -- every face with w_x[i,j,k] > 0, and likewise for the other two --
+
+    u_x[i,j,k]  <-  u_x[i,j,k]  -  ( q[i,j,k] - q[i-1,j,k] )
+
+and likewise for u_y along j and u_z along k. Closed faces are left at the zero the no-flux condition gave them. The weight enters the divergence and the matrix, not this difference.
+
+Writing the pressure in this scaled form is what keeps the timestep, the grid spacing and the density out of the step: q carries them, it has the units of a velocity, and the correction above is a plain difference. A q that satisfied the system exactly would leave every cell with zero weighted divergence.
+
+--- the two solves ---
+
+Both stage 2 and stage 3 solve from a zero initial guess, iterating until the relative residual is below the given tolerance:
+
+    || A x - b ||_2  /  || b ||_2   <   tol
+
+The choice of solver and preconditioner is yours for each, as is everything about how the systems are stored; what is fixed is the systems above and the tolerance they are solved to. The two are different operators -- one diagonally dominant and one singular -- and nothing requires the same solver to be used for both.
+
+2. Grid Layout
+
+Use a MAC grid (staggered grid):
+- u_x: stored on x-faces, shape (res_x+1, res_y, res_z)
+- u_y: stored on y-faces, shape (res_x, res_y+1, res_z)
+- u_z: stored on z-faces, shape (res_x, res_y, res_z+1)
+
+The pressure system's three weight arrays share those shapes exactly, one weight per MAC face. A component's three viscosity weight arrays are MAC-shaped on its own unknown grid -- the field less the two planes it is normal to -- so each is one wider than the unknowns along its own axis:
+
+    component x, unknowns (res_x-1, res_y, res_z):
+        (res_x, res_y, res_z)  (res_x-1, res_y+1, res_z)  (res_x-1, res_y, res_z+1)
+    component y, unknowns (res_x, res_y-1, res_z):
+        (res_x+1, res_y-1, res_z)  (res_x, res_y, res_z)  (res_x, res_y-1, res_z+1)
+    component z, unknowns (res_x, res_y, res_z-1):
+        (res_x+1, res_y, res_z-1)  (res_x, res_y+1, res_z-1)  (res_x, res_y, res_z)
+
+The pressure weights are the inputs c_x, c_y and c_z. The viscosity weights are the inputs v_ab, the weights of component a along axis b: v_xx, v_xy and v_xz are u_x's three arrays, in the order and shapes listed above, and likewise v_yx, v_yy, v_yz for u_y and v_zx, v_zy, v_zz for u_z.
+
+The cell resolution (res_x, res_y, res_z) is inferred from these shapes. Every one of these arrays is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (x, y) run contiguously in memory over z. That is the layout the caller passes in and expects back. The staggered offsets of each face-centered field are:
+- u_x offset (0.0, 0.5, 0.5)
+- u_y offset (0.5, 0.0, 0.5)
+- u_z offset (0.5, 0.5, 0.0)
+When sampling a component at a grid-unit position, subtract that field's own
+offset from the query point to get its position in the array's index space,
+and interpolate there. That applies to the transporting velocity during the
+trace and to the component being advected.
+
+The outputs o_x, o_y and o_z have the shapes of u_x, u_y and u_z and hold the velocity field after the step.
+
+The offsets are also what decide which of a component's walls is which in stage 2. A zero in an offset means that component's nodes sit on the two walls perpendicular to that axis, so it is normal there; a half means they sit half a cell in, so it is tangential there and the wall is reached through a ghost. Each component is normal to two walls and tangential to four, and no two components are normal to the same pair.
+
+The physical domain length len_y comes alongside, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. The kinematic viscosity nu, the timestep dt and the tolerance tol the two solves are taken to are given too.
+
+A valid input has res_x, res_y and res_z each at least 2; finite dt > 0, len_y > 0, nu > 0 and tol > 0; finite velocity fields that are zero on every face whose pressure weight is zero; and weights in [0, 1] as described in section 1. A system whose right-hand side is zero has the solution zero.
+
+3. Interface
+
+Fill in the implementation in the single file stable_fluids_gen.cu and build it into the Python extension stable_fluids_gen.so with the provided xmake.lua. The file already defines the `StableFluids` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_stable_fluids.py, whose `run(folder, name)` builds the benchmark's input velocity field and weights and drives one compiled module, so you can call `run(".", "stable_fluids_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the step in full. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Every field the step needs beyond the fifteen it is given -- the field each stage hands the next, the iterates and residuals of the two solves, the pressure and whatever a preconditioner wants -- must be allocated by your implementation, in `allocate()` (or in `compute()`, where the allocation is timed). The caller supplies only the three velocity fields, the twelve weight fields and the three output fields.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including the advection, the three viscosity systems, the pressure solve and the correction, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the results must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

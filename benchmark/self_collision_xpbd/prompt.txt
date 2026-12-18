@@ -1,0 +1,106 @@
+Implement the self-collision solve of an XPBD cloth simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_self_collision_xpbd.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+Cloth is a sheet, and a sheet folded onto itself has parts that are far apart in the fabric lying close together in space. Left alone they pass through each other. This solve stops them: wherever two particles of the cloth are closer than the fabric is thick, it pushes them apart until they are not. It is the collision half of an XPBD cloth step -- the prediction that produced these positions has already happened, and the stretch constraints along the fabric are somebody else's problem. Nothing here integrates: no velocity is read, none is written, and the positions the solve is given are the positions it starts from.
+
+Every particle carries the same mass, and it is taken to be one, so the inverse mass w of every particle is also one.
+
+The contacts. Two particles are in contact when they are closer together than the thickness of the cloth. The contact set is every unordered pair { i, j } with i not equal to j and
+
+    | p[i] - p[j] |  <  thickness
+
+evaluated at the positions given as input. It is determined once, before the first iteration, and then held fixed: the particles move as the solve runs, but the set of pairs it works on does not change and no pair is added or removed part way through. Each pair appears once, not twice.
+
+How that set is found is not prescribed. A uniform grid, a hash, a sort -- the choice is yours, and it is most of the work. What is prescribed is only which pairs are in it.
+
+The number of contacts is a property of the input rather than something the specification fixes, and it is not known until the search has run. Storage for the contacts therefore either has to be a bound that holds for any input, reserved in `allocate()` from the particle count and the scalar parameters, or be sized inside `compute()` from what the search finds, where the allocation is timed (see section 4); a capacity tuned to one input is not enough.
+
+The constraint. A contact between particles i and j is satisfied when they are at least `thickness` apart, so its constraint function is
+
+    C(p) = | p[i] - p[j] |  -  thickness
+
+and writing
+
+    d = p[i] - p[j]        r = | d |        n = d / r
+
+the gradient of C is n with respect to p[i] and -n with respect to p[j]. Where r is zero the direction is undefined; such a contact contributes nothing to that iteration and its multiplier is left unchanged.
+
+A contact differs from a spring in one way that matters: it may push but never pull. Two particles further apart than the thickness are not in violation of anything, and the solve must leave them alone rather than dragging them back together.
+
+The compliance. Contact is not perfectly rigid, and this is what makes the solve XPBD rather than position-based dynamics. The compliance is the reciprocal of the contact stiffness, and what appears in the solve is that compliance divided by the square of the timestep,
+
+    alpha = 1 / stiff            alphaTilde = alpha / dt^2
+
+That is the only thing dt is for here. This routine does not integrate, so the timestep enters solely through the compliance, and stiff and dt are given separately rather than pre-combined only so that each keeps its own meaning. alphaTilde is fixed for the whole solve and is the same for every contact.
+
+The multiplier. Each contact carries a scalar Lagrange multiplier lambda, which records the total impulse that contact has applied so far. Every lambda is zero when the solve begins, and it accumulates across all num_iters iterations rather than being reset between them.
+
+Write p_k for the positions at the start of iteration k, with p_0 the positions given as input, and repeat the following num_iters times.
+
+Every contact independently computes the increment to its own multiplier. Evaluating C, r and n at p_k,
+
+    if C >= 0 the contact is separated: it contributes nothing this iteration
+              and its multiplier is unchanged.
+
+    otherwise
+
+        deltaLambda = ( - C - alphaTilde * lambda ) / ( w[i] + w[j] + alphaTilde )
+
+with w = 1 for every particle, so the denominator is 2 + alphaTilde. Because a contact may only push, the multiplier is not allowed to go negative: if lambda + deltaLambda would be less than zero, deltaLambda is replaced by -lambda, which drives the multiplier to zero and no further. Then
+
+    lambda  <-  lambda + deltaLambda
+
+and the increment moves the two particles apart along n,
+
+    the contribution to i is  + w[i] * deltaLambda * n
+    the contribution to j is  - w[j] * deltaLambda * n
+
+Every contact proposes a correction to each of its two particles, and a particle in many contacts receives many proposals at once. They are applied together, averaged over the contacts that particle is in and then under-relaxed:
+
+    dp[i]  =  the sum of the contributions above over every contact particle i belongs to
+
+    p_(k+1)[i]  =  p_k[i]  +  relax * dp[i] / count[i]
+
+where count[i] is the number of contacts particle i belongs to. Because the contact set is fixed, so is count, and it counts every contact the particle is in whether or not that contact was active this iteration. A particle in no contact receives no contribution and is not moved: it keeps the position it was given, and no division by zero arises.
+
+Dividing by count[i] is not decoration and it is not the same as folding it into relax. It is what makes the iteration stable: each particle's correction is shared out over the contacts pressing on it rather than summed as though each acted alone.
+
+After the last iteration report the positions. There is nothing else to report: no velocity is computed here, and the multipliers are internal to the solve.
+
+The number of iterations is fixed and given, and it is part of the answer rather than a matter of convergence. Running more of them would move the result.
+
+Everything an iteration computes reads the state that iteration began with. No particle's position may be overwritten while any of that still remains to be formed from it, and in particular the constraints above are all evaluated at p_k, not at positions some other contact has already had corrected. This is what makes the answer independent of the order the contacts happen to be discovered in, and it is required: applying each correction the moment it is computed, so that later contacts see earlier ones' work, would make the result depend on an ordering that nothing in this specification fixes.
+
+Nothing prescribes the order in which the terms of any sum are accumulated, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Contacts
+
+Nothing is passed in describing the contacts: they are not an input, and finding them is part of what is being timed. They are defined entirely by the positions and the thickness, as section 1 sets out.
+
+Two properties of the input are worth knowing. The particles are given in no particular order -- two particles adjacent in the fabric may be unrelated addresses, and any locality an implementation wants it has to build for itself. And a folded cloth need not fill a cube: the particles' bounding box may be far from cubic, possibly only a few thicknesses deep along some axis, which is worth keeping in mind when choosing how to index it.
+
+3. Particles
+
+The input is a set of particle positions:
+- par_p, shape (3, num_particles), particle positions, already predicted
+
+The particle count is inferred from that shape. Alongside it are the cloth thickness `thickness`, the contact stiffness stiff, the timestep dt, the iteration count num_iters, and the under-relaxation factor relax. A valid input has thickness > 0, stiff > 0, dt > 0, num_iters >= 1 and relax > 0.
+
+The output, o_p, is the particle positions after the solve, shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file self_collision_xpbd_gen.cu and build it into the Python extension self_collision_xpbd_gen.so with the provided xmake.lua. The file already defines the `SelfCollisionXpbd` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the scalar parameters in members, copies the input array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_self_collision_xpbd.py, whose `run(folder, name)` builds the benchmark's input cloth and drives one compiled module, so you can call `run(".", "self_collision_xpbd_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire solve. It reads the input device buffer, which it may overwrite, and writes the results into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the solve must run inside `compute()`, on every call -- including finding the contacts, whatever acceleration structure that needs, whatever is counted or built once before the first iteration, every one of the num_iters iterations, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_p.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

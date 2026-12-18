@@ -1,0 +1,146 @@
+Implement one implicit integration step of a finite-element elastic solid in CUDA, solved by projective dynamics, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_fem_pd.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The solid is a tetrahedral mesh. Its vertices carry the positions and velocities; its tetrahedra carry the material. Each tetrahedron compares the shape it currently has with the shape it had when the solid was undeformed, and pulls its four vertices back toward the undeformed shape. Nothing else acts on them: there is no gravity, no damping and no external force of any kind, so a vertex is moved only by the tetrahedra it belongs to. One step advances the vertices under those forces, evaluated not where the vertices are now but where the step is trying to put them.
+
+The deformation. Tetrahedron t has vertices i0, i1, i2, i3. Write X for the rest positions and x for the current ones, and build the two three-by-three matrices whose *columns* are the three edges leaving the first vertex,
+
+    Dm = [ X[i1] - X[i0] ,  X[i2] - X[i0] ,  X[i3] - X[i0] ]
+    Ds = [ x[i1] - x[i0] ,  x[i2] - x[i0] ,  x[i3] - x[i0] ]
+
+Dm depends only on the rest shape, so it and anything built from it are the same at every iteration and for the whole step. Write
+
+    B = Dm^-1        F = Ds * B        vol_t = det(Dm) / 6
+
+for the rest inverse, the deformation gradient and the rest volume. F is the local linear map carrying the rest shape of the tetrahedron to its current one: it is the identity where the element is undeformed and a pure rotation where the element has moved without changing shape.
+
+The mass. Each tetrahedron carries mass rho * vol_t and hands a quarter of it to each of its four vertices, so vertex i has
+
+    m[i] = sum over tetrahedra t containing i of  rho * vol_t / 4
+
+This lumped mass is the only mass in the step; there is no consistent mass matrix.
+
+The element weight. Tetrahedron t is stiff in proportion to how much material it holds,
+
+    w_t = stiff * vol_t
+
+The step is implicit. Writing x for the positions the step starts from, v for the velocities, and
+
+    y = x + dt * v
+
+for the position the vertices would reach if no force acted on them, the step looks for the positions that balance the pull of the elements against the inertia carrying the vertices toward y. Projective dynamics reaches them by alternating two half-steps, each of which is easy on its own, rather than by linearising the whole problem at once.
+
+The idea is to give every tetrahedron a target of its own. A tetrahedron is happy when its deformation gradient is a rotation -- when it has moved and turned but not stretched or sheared -- and the set of rotations is a manifold. So each tetrahedron t carries an auxiliary rotation R_t, and the two half-steps take turns: one moves each R_t to the closest rotation with the vertices held fixed, the other moves the vertices with every R_t held fixed. The energy the pair is descending is
+
+    E(x) = sum over i of  m[i] * | x[i] - y[i] |^2 / ( 2 dt^2 )
+         + sum over t of  w_t * || F_t(x) - R_t ||_F^2 / 2
+
+with || . ||_F the Frobenius norm. Note what this is not: it is not the Neo-Hookean or St Venant-Kirchhoff energy of a tetrahedron, and it is not a linearisation of one. It is quadratic in the vertex positions once the R_t are fixed, and that is exactly what makes the second half-step a linear one. The material this describes is the as-rigid-as-possible or corotational solid, which resists any departure from a rotation and does so with a single stiffness rather than two Lame parameters.
+
+Start from x = y and repeat the following num_iters times. Write x_n for the positions at the start of iteration n, and x_(n-1) for those at the start of the one before it, with x_(-1) taken to be y.
+
+The local step. Every tetrahedron independently takes the rotation closest to the deformation gradient it currently has. Writing F_t for that gradient, evaluated at x_n,
+
+    R_t = the rotation minimising || F_t - R ||_F
+
+which is the orthogonal factor of the polar decomposition of F_t. Concretely, for a singular value decomposition F_t = U S V^T with the entries of S non-negative, R_t = U V^T, except that if det( U V^T ) is negative then the sign of the column of U belonging to the smallest singular value is flipped first, so that det( R_t ) is +1 and R_t is a rotation rather than merely an orthogonal matrix. Any method producing that matrix is acceptable -- a singular value decomposition, or an iteration converging to the polar factor -- provided it produces a rotation.
+
+Nothing here couples one tetrahedron to another, and nothing carries over from the previous iteration: each R_t depends only on where its four vertices are now.
+
+The global step. With every R_t now fixed, the vertices want to move to the positions minimising E above with the R_t held constant. Those positions are the solution of a linear system whose matrix is
+
+    A = M / dt^2  +  sum over t of  w_t * G_t^T G_t
+
+where M is the diagonal lumped mass and G_t is the linear map taking the vertex positions to F_t. A is symmetric and positive definite, and the three coordinates do not mix -- the same scalar matrix over the vertices applies to each of x, y and z separately.
+
+It is worth writing G_t out, because everything the global step needs follows from it. F_t is linear in the four vertex positions, and separating them gives
+
+    F_t = sum over k = 0..3 of  x[i_k] * g_k^T
+
+where g_1, g_2 and g_3 are the three *rows* of B and
+
+    g_0 = - ( g_1 + g_2 + g_3 )
+
+Those four vectors depend only on the rest shape. They sum to zero, which is why a rigid translation of the tetrahedron leaves F_t alone, and why the element applies no net force whatever R_t is.
+
+That system is not solved. The alternation above is itself a fixed point iteration, so the positions the global step is aiming at are not the answer either -- they are only the next guess -- and computing them accurately is wasted work. The global step instead advances the system by a single Jacobi sweep, which needs only the diagonal of A and one pass over the tetrahedra. Writing
+
+    diag[i] = m[i] / dt^2  +  sum over t containing i of  w_t * | g_k |^2
+
+with k the position of vertex i within tetrahedron t, the sweep is, for every vertex i,
+
+    acc[i] = m[i] * y[i] / dt^2
+           + sum over t containing i of  w_t * ( ( R_t - F_t ) * g_k  +  | g_k |^2 * x_n[i] )
+
+    xJacobi[i] = acc[i] / diag[i]
+
+Both sums run over the tetrahedra vertex i belongs to, and in both, k and g_k are that vertex's own slot and vector within the tetrahedron being summed. F_t is the gradient at x_n, the same one the local step just used.
+
+Whether the division by diag is done as a division or as a reciprocal built once and multiplied by is left open, along with every other last-digit choice in the sweep. Perturbing the diagonal does not move the fixed point -- that of x <- x + ( b - A x ) / diag is A x = b whatever diag is -- but the step stops after num_iters iterations, short of the fixed point, so the result depends on the path the iteration takes and a perturbed diagonal does change it slightly. A reciprocal changes each diag[i] only by a rounding, and a difference of that size is accepted here as a last-digit difference like any other.
+
+This is where the method earns its keep, and it is worth being explicit about why. A is built from the rest shape, the density, the stiffness and the timestep, and from nothing else: it does not depend on the positions, so it does not change between iterations, and it does not depend on the R_t the local step just produced -- those enter only through acc. B, vol_t, w_t, the four g_k of every tetrahedron, the lumped mass and the whole of diag can therefore be built once before the first iteration and reused by every one of them. And because a single sweep replaces a linear solve, an iteration costs one pass over the tetrahedra, with no inner iteration, no inner products and no convergence test to synchronise on.
+
+A plain Jacobi sweep converges slowly, so the sweep is accelerated. Two numbers are applied to it, in this order. First an under-relaxation by relax,
+
+    xRelaxed[i] = x_n[i] + relax * ( xJacobi[i] - x_n[i] )
+
+and then a Chebyshev semi-iterative weighting against the iteration before last,
+
+    x_(n+1)[i] = omega_n * ( xRelaxed[i] - x_(n-1)[i] ) + x_(n-1)[i]
+
+where omega_n follows the recurrence
+
+    omega_n = 1                                for n < cheb_start
+    omega_n = 2 / ( 2 - cheb_rho^2 )           for n = cheb_start
+    omega_n = 4 / ( 4 - cheb_rho^2 * omega_(n-1) )   for n > cheb_start
+
+The first few iterations are therefore plain Jacobi, which lets the iteration settle before the acceleration is switched on; cheb_start says how many. cheb_rho is the spectral radius of the Jacobi iteration and is given as an input rather than estimated, so that every implementation weights the iteration identically.
+
+After the last iteration report
+
+    x   and   v = ( x - x_start ) / dt
+
+where x_start is the position the step began with. Here v is the velocity implied by the positions the iteration actually reached.
+
+The number of iterations is fixed and given, and it is part of the answer rather than a matter of convergence. Running more of them would move the result: the alternation converges, but only linearly even with the acceleration, and num_iters iterations is what the step is defined to be.
+
+Everything an iteration computes reads the state that iteration began with. No vertex's position may be overwritten while any of that still remains to be formed from it, and in particular the sweep above gathers x_n, not positions some other vertex has already had updated.
+
+Nothing prescribes the order in which the terms of any sum are accumulated, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Tetrahedra
+
+The mesh is given as a list of tetrahedra, in no particular order:
+- tet, shape (4, num_tets), int32, the four vertex indices of each tetrahedron
+
+tet[0, t], tet[1, t], tet[2, t] and tet[3, t] are i0, i1, i2 and i3. The four are always four different vertices, every index is in range, and no tetrahedron is degenerate: det(Dm) is strictly positive for every one of them. The same holds of the deformed mesh the step starts from -- det(Ds) is strictly positive in every element. Every vertex belongs to at least one tetrahedron.
+
+Nothing about the ordering of the list is promised or required. Tetrahedra that share a vertex, an edge or a face may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the sums above are gathered onto the vertices; that choice is yours.
+
+3. Vertices
+
+The input is a set of vertex positions, velocities and rest positions:
+- par_x, shape (3, num_verts), current vertex positions
+- par_v, shape (3, num_verts), vertex velocities
+- par_rest, shape (3, num_verts), rest vertex positions
+
+The vertex count is inferred from those shapes, and the tetrahedron count from the shape in section 2. Alongside them are the density rho, the stiffness stiff, the timestep dt, the iteration count num_iters, the spectral radius cheb_rho, the under-relaxation factor relax, and cheb_start, the iteration at which the Chebyshev weighting begins. rho, stiff and dt are positive, num_iters is at least 1, cheb_rho lies in [0, 1), relax lies in (0, 1], and cheb_start is at least 0.
+
+The output is the vertex positions o_x and velocities o_v after the step, each float32 of shape (3, num_verts), in the same vertex order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file fem_pd_gen.cu and build it into the Python extension fem_pd_gen.so with the provided xmake.lua. The file already defines the `FemPd` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_fem_pd.py, whose `run(folder, name)` builds the benchmark's input mesh and drives one compiled module, so you can call `run(".", "fem_pd_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex and tetrahedron counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever structure the gathering needs, whatever is built once from the rest shape, such as the diagonal of A, every one of the num_iters iterations, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

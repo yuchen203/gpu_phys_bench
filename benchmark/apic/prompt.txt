@@ -1,0 +1,168 @@
+Implement one full step of an APIC fluid simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_apic.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The step carries the particles round the whole cycle: onto the grid, through a grid update, back onto the particles, and then forward in space.
+
+Stage 1, particle to grid. Use a linear kernel in all three dimensions, so each particle contributes to a 2x2x2 stencil of neighbouring grid nodes. Every particle carries the same mass, so a particle's contribution to a node's mass is the trilinear weight for that node, and the common factor cancels in the division below.
+
+What separates APIC from a plain transfer is the momentum. A particle carries, besides its velocity, an affine matrix C describing how the velocity varies in the neighbourhood it stands for, and it contributes to a node not its own velocity but the velocity that affine field predicts at the node:
+
+    v_p  +  C_p ( x_i - x_p )
+
+where x_i is the position of the node being written and x_p the position of the particle, both in physical units, and the displacement runs from the particle to the node. A particle's contribution to a node's momentum is the trilinear weight for that node times that quantity. Setting C to zero would recover a plain transfer exactly.
+
+Mass and momentum accumulate independently for each of the three face-centered fields, since each field's nodes sit at different positions. That matters more here than it does for a plain transfer: x_i is the position of the node of the field being written, so the same particle sees three different displacements for the three fields, and the u_x nodes it writes are half a cell away in y and z from the u_y and u_z nodes it writes. Only row c of C is needed for component c, since only that row of C ( x_i - x_p ) is being accumulated.
+
+When every particle has been scattered, divide each node's momentum by its mass to get the grid velocity, and set the velocity of any node whose mass is zero to zero.
+
+Only one grid is needed for the whole step. The grid is updated in place from here on, and nothing later asks what it held before: the affine state carries the detail a plain transfer loses, so there is no blend to form and no earlier grid to difference against.
+
+Stage 2, the grid update. Two things happen to the grid, in this order.
+
+  - Gravity, applied to the y field alone, at every node that received mass in stage 1:
+
+        u_y  <-  u_y  -  gravity * dt
+
+    A node whose mass was zero is left holding zero. It has no velocity to accelerate, and giving it one would let the interpolation in stage 4 read a velocity that no particle put there.
+
+  - A solid wall on the outside of the domain, applied to the normal component of each face-centered field on the two faces of the domain perpendicular to it, and applied whether or not the node has mass:
+
+        u_x[0, j, k] = u_x[res_x, j, k] = 0
+        u_y[i, 0, k] = u_y[i, res_y, k] = 0
+        u_z[i, j, 0] = u_z[i, j, res_z] = 0
+
+Stage 3, pressure projection. Gravity has left the velocity field with a divergence, and the projection takes it out.
+
+The fluid is the union of spheres of radius r = (sqrt(3) / 2) * ds, one about each particle, and the boundary conditions are read off that surface rather than off the cells the particles happen to occupy. Sampled at the centre of cell (i, j, k), the signed distance to it is
+
+    phi[i,j,k]  =  min over all particles of  | x_c - x_p |   -   r,   capped above at ds
+
+with x_c = (i + 0.5, j + 0.5, k + 0.5) * ds the cell centre and x_p the particle's position, both in physical units.
+
+The radius is the distance from a cell centre to its farthest corner, and that is what closes the surface over the inside of the water: a particle anywhere in a cell other than exactly on one of its corners lies strictly within r of its centre, so every cell the particles occupy comes out fluid. A smaller one does not. At half a cell the ball about a cell centre is the one inscribed in it, so a cell whose particles all happen to sit in its corners is air -- a one-cell bubble in the middle of the water carrying a free surface that is not there.
+
+The cap costs nothing: every phi the system below reads is smaller than ds -- a fluid cell's own phi is negative, and an air cell one face away from a fluid cell is within ds of it -- so nothing that is used is clipped. It is also what makes the minimum a local one: only a cell whose centre is within r + ds of a particle can be held under the cap by it, which on each axis is at most the particle's own cell and the two cells either side of it, so only those cells need be considered for it. Any field that agrees with this one wherever it is below ds poses the same system, a wider band around the same union of spheres included.
+
+A cell is fluid if phi < 0 and air otherwise. Only fluid cells are unknowns. The fluid cells are every cell holding a particle together with those a particle comes within r of from outside: the set the particles occupy, dilated by rather less than a cell.
+
+The divergence of a fluid cell is taken undivided, as a difference of face velocities rather than a derivative:
+
+    D  =  ( u_x[i+1,j,k] - u_x[i,j,k] )  +  ( u_y[i,j+1,k] - u_y[i,j,k] )
+          +  ( u_z[i,j,k+1] - u_z[i,j,k] )
+
+Each of the cell's six faces carries a weight, and what the face divides decides it:
+
+    fluid neighbour        w = 1
+    air neighbour          w = 1 / theta,   theta = max( phi_c / (phi_c - phi_a),  0.01 )
+    outside the domain     w = 0
+
+where phi_c is the fluid cell's own phi and phi_a the air neighbour's. The system solved over the fluid cells, for a scaled pressure q, is
+
+    ( sum of the six w )  *  q_c   -   sum over the fluid neighbours of  q_n   =   -D_c
+
+The three kinds of neighbour are each handled by that one line. A fluid neighbour appears on both sides. A solid neighbour counts toward neither, which is the wall. An air neighbour adds to the diagonal alone, and what it adds is the free-surface condition q = 0 imposed where the surface is rather than at the centre of the air cell: phi is taken linear along the line joining the two centres, so it crosses zero a fraction theta of the way from the fluid cell, and writing that condition as a ghost value carried at the air cell's own centre,
+
+    q_ghost  =  q_c * ( 1 - 1 / theta ),
+
+and putting q_ghost in place of q_n gives q_c - q_ghost = q_c / theta across that face, which is the 1 / theta above. A cell centre approaching the surface from inside sends theta to zero, so it is clamped from below at 0.01; the clamp is part of the system, and the correction below has to apply the same one. Taking theta = 1 everywhere -- the condition imposed at the air cell's centre instead of at the surface -- would be the cruder thing this replaces. Because valid inputs leave every connected region of fluid cells with at least one air neighbour (section 3), the matrix is symmetric and positive definite either way, and strictly diagonally dominant at every fluid cell that touches air.
+
+Solve it from a zero initial guess, iterating until the relative residual is below the given tolerance (if b is zero, the answer is q = 0):
+
+    || A q - b ||_2  /  || b ||_2   <   tol
+
+The choice of solver and preconditioner is yours, as is everything about how the system and the level set are stored; what is fixed is phi, the system above and the tolerance it is solved to.
+
+Then correct the velocity. Across every face that lies between two cells of which at least one is fluid, and taking q at an air cell to be the ghost value its fluid neighbour gives it -- q_ghost = q_c * (1 - 1/theta), the same theta and the same clamp as the matrix --
+
+    u_x[i,j,k]  <-  u_x[i,j,k]  -  ( q[i,j,k] - q[i-1,j,k] )
+
+and likewise for u_y along j and u_z along k. Faces on the outside of the domain are left at the zero the wall gave them, and a face between two air cells is left as it stands.
+
+Using the ghost value here and 1 / theta in the matrix is one statement made twice: the correction is the discrete gradient whose divergence the matrix applied, so a q that satisfied the system exactly would leave every fluid cell with zero divergence. Writing the pressure in this scaled form is what keeps the timestep, the grid spacing and the density out of the step: q carries them, it has the units of a velocity, and the correction above is a plain difference.
+
+Stage 4, grid to particle. Interpolate with the same linear kernel, from the grid as stage 3 left it. Compute the interpolation weights yourself, in FP32. The texture unit's linear filtering is not an implementation of this: it carries the interpolation weight in eight fractional bits, so a sample can be wrong by 2^-9 of the difference between neighbouring values -- far above the FP32 rounding of the interpolation itself, and invisible to a constant field, which any weights summing to one reproduce exactly. A particle takes two things off it.
+
+The first is its velocity, interpolated in the ordinary way, each component from its own face-centered field:
+
+    v_p = sum over the stencil of  w * v_node
+
+The second is the affine state B, a 3x3 matrix, the same sum weighted by where each node sits relative to the particle:
+
+    B_p = sum over the stencil of  w * v_node * ( x_node - x_p )^T
+
+the displacement running from the particle to the node and being in physical units, so that B has the units of a velocity times a length. Written out per entry, row r and column d of B is
+
+    B[r][d] = sum of  w * v_node^r * ( x_node - x_p )_d
+
+Each velocity component is interpolated from its own field, so the three components are read from three different sets of nodes. That carries into B as well, and it is the part worth being careful about: row r of B is built entirely from field r -- field r's weights, field r's node velocities, and the displacements to field r's nodes. One particle therefore uses three different stencils and three different sets of displacements, one per row.
+
+The affine matrix the particle carries out of the step, and that stage 1 of a following step would consume, is
+
+    C  =  B D^-1
+
+where D is a property of the interpolation kernel. For a linear kernel it is diagonal, with entry d equal to
+
+    ds^2 * f_d * ( 1 - f_d )
+
+where f_d is how far the particle sits across its cell along axis d, measured in that row's own field -- so D is neither constant nor the same for all three rows, and each row of C is divided by the D belonging to the field that row was read from. Valid inputs place every particle so that no f_d is 0 or 1, so D is always invertible.
+
+Stage 5, advection. Move each particle with the velocity it just received:
+
+    x_new = x_old + dt * v_new
+
+The particle is not clamped or reflected: a particle that leaves the domain is reported where it went. One step is run and nothing reads the positions afterwards.
+
+Note what has to be finished before what. Stage 1 is a scatter and stage 4 a gather over the same grid, so every particle's contribution must be in place before any particle reads it back; the divide that ends stage 1 must be complete before the update in stage 2 begins; the projection needs the whole divergence field, and phi complete, before it can begin; the solve must reach the tolerance before the correction; and the correction must be complete before stage 4 reads the grid. Beyond these, nothing in the step is ordered.
+
+2. Grid Layout
+
+Use a MAC grid (staggered grid):
+- u_x: stored on x-faces, shape (res_x+1, res_y, res_z)
+- u_y: stored on y-faces, shape (res_x, res_y+1, res_z)
+- u_z: stored on z-faces, shape (res_x, res_y, res_z+1)
+
+These shapes define the indexing used throughout this description (u_x[i, j, k] and so on). The grid is internal to the step, so how it is stored is yours to choose.
+
+The staggered offsets of each face-centered field are:
+- u_x offset (0.0, 0.5, 0.5)
+- u_y offset (0.5, 0.0, 0.5)
+- u_z offset (0.5, 0.5, 0.0)
+When scattering to or sampling from a field at a grid-unit position, apply that
+field's own offset to the particle position before computing the weights. Node
+(i, j, k) of u_x therefore sits at grid-unit position (i, j + 0.5, k + 0.5), and
+at ds times that in physical units; likewise for the other two fields with their
+own offsets. Those are the x_i the affine term is evaluated at on the way out,
+and the x_node the displacements in B are measured to on the way back.
+
+3. Particles
+
+The input is a set of particles, each carrying a position, a velocity and an affine matrix:
+- par_p, shape (3, num_particles), particle positions in physical units
+- par_u, shape (3, num_particles), particle velocities at the start of the step
+- par_c, shape (3, 3, num_particles), the affine matrix of each particle, par_c[r, c, n] being row r and column c of particle n's matrix
+
+The particle count is inferred from these shapes. The cell resolution (res_x, res_y, res_z) and the physical domain length len_y are given alongside them, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. Particle positions are in physical units, so dividing by ds puts them in grid units. Valid inputs keep every particle's input position more than half a cell from every face of the domain -- in grid units, each coordinate lies strictly between 0.5 and that axis's resolution minus 0.5 -- so every particle's 2x2x2 stencil lies inside each field's grid. The timestep dt, the gravity magnitude and the tolerance tol the pressure system is solved to are given too. Valid inputs also have len_y > 0, dt > 0, gravity >= 0 and tol > 0, and leave every connected region of fluid cells, as phi defines them, with at least one air neighbour, so no body of fluid is sealed in by the walls.
+
+The output is the state after the step:
+- o_p, shape (3, num_particles), the advected positions
+- o_u, shape (3, num_particles), the updated velocities
+- o_c, shape (3, 3, num_particles), the updated affine matrices, in the same layout as par_c
+
+in the same particle order as the input. The grid is internal to the step: allocate whatever it needs -- the velocity grid, the mass accumulators, the level set and the fluid marker it defines, the pressure and whatever the solver wants -- in `allocate()`.
+
+4. Interface
+
+Fill in the implementation in the single file apic_gen.cu and build it into the Python extension apic_gen.so with the provided xmake.lua. The file already defines the `Apic` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds and how a particle position maps to each field's nodes -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_apic.py, whose `run(folder, name)` builds the benchmark's input particles and drives one compiled module, so you can call `run(".", "apic_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count, the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including clearing the accumulators, all five stages including the whole pressure solve, any copying the step needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the results must be written into the output device buffers, from which `output()` copies them, rather than saved to o_p.npy, o_u.npy, o_c.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

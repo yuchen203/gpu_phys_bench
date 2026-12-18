@@ -1,0 +1,146 @@
+Implement one full simulation step of a Position-Based Fluids (PBF) solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_pbf.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The step takes the particles at the start of a frame and returns them at the start of the next. It advances them under gravity, projects them onto the constraint that the fluid have uniform density, reads the velocity back out of how far that projection moved them, and finally puts back the small-scale swirl the projection damps out and lets neighbouring particles drag on each other. In order:
+
+    1. gravity and prediction
+    2. the density constraint solve, run num_iters times
+    3. the velocity update
+    4. vorticity confinement
+    5. XSPH viscosity
+
+The stages are sequential and each one consumes what the one before it produced. Where a stage sweeps over all the particles, the sweep is simultaneous: every particle's new value is computed from the values the sweep started with, and none is overwritten until all of them have been computed. Writing a particle's result as it is computed, so that particles handled later read neighbours that have already moved or already been corrected, is a different calculation at every stage below.
+
+Two smoothing kernels are used, both cut off at the radius h. Writing r for the distance between two particles, the density kernel is the poly6 kernel
+
+    W(r) = (315 / (64 * pi * h^9)) * (h^2 - r^2)^3      for 0 <= r <= h
+    W(r) = 0                                            otherwise
+
+and the gradient comes from the spiky kernel, which for the vector d = x_i - x_j with r = |d| is
+
+    grad W(d) = -(45 / (pi * h^6)) * (h - r)^2 * (d / r)   for 0 < r <= h
+    grad W(d) = 0                                          otherwise
+
+Note the gradient is taken to be zero at r = 0, where d/r is undefined; a particle exerts no gradient on itself. Two particles are neighbours when the distance between them is at most h. A particle is its own neighbour wherever a sum below runs over neighbours; in the density sum this contributes W(0), and everywhere else the particle's own term works out to zero on its own, either because grad W is zero at r = 0 or because the velocity difference with itself is.
+
+Neighbours are always the pairs that are within h of each other at the positions current when the sum is taken. Positions move during the constraint solve, so the neighbourhood is not fixed for the whole step.
+
+Stage 1, gravity and prediction. Writing x for the input positions and v for the input velocities, and with the timestep dt and the gravitational acceleration gravity given as inputs,
+
+    v_i <- v_i + dt * (0, -gravity, 0)
+    p_i <- x_i + dt * v_i
+
+so gravity acts along -y. The predicted positions p are what the constraint solve works on. The input positions x are kept: stage 3 needs them.
+
+Stage 2, the density constraint solve. One iteration is two sweeps over the particles, in this order.
+
+Sweep A, the multipliers. Every particle's density is
+
+    rho_i = sum over neighbours j of  W(|p_i - p_j|)
+
+and the constraint it must satisfy is
+
+    C_i = rho_i / rho0 - 1
+
+with rho0 the rest density, given as an input. Particles all carry the same mass, and it is taken to be one: only the ratio of mass to rest density ever appears, so rho0 carries that scale on its own. The constraint's gradient with respect to each particle's position is
+
+    grad_k C_i = (1 / rho0) * sum over neighbours j of  grad W(p_i - p_j)   when k = i
+    grad_k C_i = -(1 / rho0) * grad W(p_i - p_j)                            when k = j
+
+and the multiplier is that constraint divided by the total squared gradient,
+
+    lambda_i = - C_i / ( sum over k of |grad_k C_i|^2  +  eps )
+
+where the sum runs over the particle itself and all its neighbours, and eps is a relaxation term given as an input that keeps the quotient finite where the gradients vanish.
+
+Sweep B, the position corrections. Every particle accumulates
+
+    dp_i = (1 / rho0) * sum over neighbours j of  (lambda_i + lambda_j + s_ij) * grad W(p_i - p_j)
+
+where s_ij is an artificial pressure term that keeps particles from clumping,
+
+    s_ij = - corr_k * ( W(|p_i - p_j|) / W(corr_dq) ) ^ corr_n
+
+with corr_k, corr_dq and the integer exponent corr_n given as inputs. Then every particle moves,
+
+    p_i <- p_i + dp_i
+
+Both sweeps are simultaneous, in the sense given above: within an iteration every lambda comes from the positions the iteration started with, every dp comes from those same positions and from all the lambdas of sweep A, and no position is updated until every dp has been formed.
+
+After the positions move, clamp each coordinate to the domain,
+
+    p <- min(max(p, 0), dom_len)
+
+so particles stay inside the box. Run exactly num_iters iterations, where num_iters is given as an input; there is no convergence test.
+
+Stage 3, the velocity update. The velocity is not carried over from stage 1. It is read back out of the total displacement the step has produced, from the original input positions to the solved ones,
+
+    v_i <- (p_i - x_i) / dt
+
+This is what makes the constraint solve act on the velocities as well as the positions, and it is why the input positions had to be kept.
+
+Stage 4, vorticity confinement. The solve smooths away small-scale rotation; this puts some back. It is two sweeps, in this order, both over the solved positions p and the velocities from stage 3. First the vorticity carried by each particle,
+
+    omega_i = sum over neighbours j of  (v_i - v_j) x grad W(p_i - p_j)
+
+where x denotes the cross product. This is the SPH estimate of the curl of the velocity field. Note the order of the difference: (v_i - v_j), not (v_j - v_i). The two differ by a sign, and with the sign reversed the vector is the negative of the curl, which points the confinement force the wrong way round.
+
+Then the direction in which the vorticity gets stronger, which is the gradient of the magnitude |omega|, estimated the same way,
+
+    eta_i = sum over neighbours j of  |omega_j| * grad W(p_i - p_j)
+
+where |omega_j| is the length of the neighbour's vorticity vector from the first sweep. Normalising gives
+
+    N_i = eta_i / |eta_i|    when |eta_i| > 0
+    N_i = 0                  when |eta_i| = 0
+
+the second case being the one where the vorticity magnitude has no local gradient to follow, so there is no direction to push along and no force. Then
+
+    v_i <- v_i + dt * vort_eps * ( N_i x omega_i )
+
+with the confinement strength vort_eps given as an input. Every omega must be formed before any eta is, because eta_i reads the vorticity magnitudes of the neighbours, and no velocity may be updated before every eta has been formed.
+
+Stage 5, XSPH viscosity. Finally each particle's velocity is nudged toward the average of the velocities around it, using the velocities that stage 4 produced,
+
+    v_i <- v_i + visc_c * sum over neighbours j of  (v_j - v_i) * W(|p_i - p_j|)
+
+with the viscosity coefficient visc_c given as an input. Note the order of this difference too: (v_j - v_i), the neighbour's velocity minus the particle's own. Reversed, the correction drives neighbouring particles apart in velocity rather than together, which is anti-viscosity.
+
+The step's output is the solved positions p and the velocities after stage 5.
+
+No factor of one over the density, and no particle mass, appears in front of the sums in stages 4 and 5. The constant that usually stands there is positive and merely scales the correction, so it has been folded into vort_eps and visc_c rather than carried as separate inputs they could never be distinguished from.
+
+2. Domain and Neighbourhood
+
+The domain is the cube [0, dom_len]^3, with dom_len given as an input, and the clamp in stage 2 is the only boundary treatment: nothing else in the step reflects, bounces or otherwise responds to a wall. Particle positions are in the same units as h and dom_len.
+
+Nothing in the specification prescribes how neighbours are found. Testing every pair is correct and far too slow; the usual approach is to bin the particles into a uniform grid, so that a particle's neighbours all lie in its own cell and the ones around it. The choice is yours as long as every pair within h of each other interacts, at the positions current when each sum is taken.
+
+3. Particles
+
+The input is a set of particle positions and velocities:
+- par_p, shape (3, num_particles), particle positions
+- par_v, shape (3, num_particles), particle velocities
+
+The particle count is inferred from those shapes. Alongside them are the kernel radius h, the rest density rho0, the relaxation term eps, the artificial pressure parameters corr_k, corr_dq and corr_n, the iteration count num_iters, the domain edge dom_len, the timestep dt, the gravitational acceleration gravity, the confinement strength vort_eps, and the viscosity coefficient visc_c.
+
+A valid input has every input position inside the box [0, dom_len]^3, and h > 0, rho0 > 0, eps > 0, 0 < corr_dq < h (so W(corr_dq) > 0), corr_n >= 1, num_iters >= 1, dom_len > 0 and dt > 0. The predicted positions of stage 1 are not clamped until the end of the first iteration, so the first iteration's sweeps may see particles outside the box; every pair within h must still interact there.
+
+The output is o_p and o_v, the particle positions and velocities after the step, each of shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file pbf_gen.cu and build it into the Python extension pbf_gen.so with the provided xmake.lua. The file already defines the `Pbf` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_pbf.py, whose `run(folder, name)` builds the benchmark's input particles and drives one compiled module, so you can call `run(".", "pbf_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever neighbour structure the step needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions and velocities must be written into the output device buffers, from which `output()` copies them, rather than saved to o_p.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

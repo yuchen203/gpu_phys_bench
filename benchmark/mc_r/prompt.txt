@@ -1,0 +1,167 @@
+Implement one full step of an advection-reflection fluid simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_mc_r.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The step advances a MAC velocity field through one timestep dt. It is built from two operators, an advection A and a projection P, which are defined further down; this section says how the step arranges them.
+
+The usual arrangement is to advect a whole step and then project. That loses energy, and it loses it for a structural reason rather than a numerical one: the projection throws away the divergent part of the field it is given, the advection keeps generating one, and every step discards it again. Reflection keeps it instead. Rather than replacing the field by its projection, the step reflects the field through its projection -- twice the projection less the field -- which removes the divergence at the end of the half step in the same way but returns a field on the far side of the divergence-free manifold rather than on it, so that the next half step arrives back at it instead of having to be corrected onto it again.
+
+The step is five stages. Write u0 for the field that comes in.
+
+    Stage 1     u_half  =  A( u0 , u0 , dt/2 )
+    Stage 2     v_half  =  P( u_half )
+    Stage 3     u_r     =  2 * v_half  -  u_half
+    Stage 4     u_1     =  A( u_r , v_half , dt/2 )
+    Stage 5     u_out   =  P( u_1 )
+
+Two things about that sequence are worth stating plainly because they are the parts that are easy to get wrong.
+
+Stage 3 is a reflection and not a projection: the field it produces is not divergence-free, and it is not meant to be. Replacing it with v_half -- that is, dropping the reflection -- gives an ordinary two-half-step advect-and-project scheme, which is a correct fluid solver and a different one from this.
+
+Stage 4 advects u_r, but it transports it with v_half. Those are two different fields and the operator takes them separately for that reason: the quantity being carried is the reflected field, and the velocity carrying it is the divergence-free one. Advecting u_r with itself is the mistake this arrangement invites, and it is the divergence-free transport that the scheme's cancellation depends on.
+
+Stage 1, by contrast, is a self-advection: the field carries itself, so both arguments are u0.
+
+Every advection is followed by re-imposing the no-flux condition, described under the projection below, before the next stage runs.
+
+--- the advection operator ---
+
+A( f , v , dt ) advects each of the three components of the field f, by the velocity field v, over a timestep dt. Both f and v are MAC velocity fields; v is held steady over the step.
+
+Use MacCormack advection: a semi-Lagrangian step, a second semi-Lagrangian step run backwards to measure what the first one lost, and a correction built from the difference. It is the correction that makes the scheme second order in space; a plain semi-Lagrangian step smears the field badly in one timestep and MacCormack costs about twice as much to avoid most of that.
+
+Use RK2 (the midpoint method) for backtracing, in both directions. Writing x for the sample point in grid units, h for the operator's timestep in grid units -- h = dt / ds, where dt is the timestep A is given, half of the step's, and ds the grid spacing -- and v for the transporting velocity field:
+
+    backward:  k1 = v( x )        k2 = v( x - h/2 * k1 )        x_back = x - h * k2
+    forward:   k1 = v( x )        k2 = v( x + h/2 * k1 )        x_fwd  = x + h * k2
+
+The stage coefficients are part of the specification: the several second-order Runge-Kutta methods differ in where they place their stage and how they weight it, and they do not give the same answer. Note that the two traces are not the same trace run in reverse -- both start from x, and the forward one is not obliged to return to where the backward one came from. That failure to return is exactly what the scheme measures.
+
+The traces are computed in grid units, so a velocity of v displaces a point by dt * v / ds. Each of the three components of f is advected separately, each sample sitting at its own staggered face position x, and each traced with the same transporting field v. Writing p for the component being advected and p_old for the field as given, the scheme is three steps:
+
+    (1) The forward step, an ordinary semi-Lagrangian advection:
+
+            p_hat( x )  =  interp( p_old , x_back )
+
+        Let lo and hi be the smallest and the largest of the eight values of
+        p_old that this interpolation reads. They are needed in step (3).
+
+    (2) The backward step, which advects the result of step (1) back again:
+
+            p_tilde( x )  =  interp( p_hat , x_fwd )
+
+        This reads p_hat as a field, so every sample of it must exist before
+        this step runs anywhere: the two steps cannot be fused into one pass
+        over the grid.
+
+    (3) The correction, and the limiter that keeps it stable:
+
+            p_new  =  p_hat( x )  +  ( p_old[ x ] - p_tilde( x ) ) / 2
+
+        where p_old[ x ] is the value the field already holds at this sample --
+        the array element itself, not an interpolation. If p_new lies outside
+        [ lo , hi ] it is discarded and p_hat( x ) is used instead.
+
+The limiter is not optional and it is not a detail. The correction is an extrapolation, and near a sharp feature it can overshoot into a value that appears nowhere in the data it came from; left in, those values grow from one step to the next. Clamping to the range the first interpolation actually read is what makes the scheme stable, and falling back to p_hat rather than to the nearer end of the range is what keeps it from flattening the extremum it was trying to preserve.
+
+The advection reads the fields exactly as they are stored, including the zeros the no-flux condition leaves on the faces the solid closes. Nothing is extrapolated into the solid and no sample is masked or reweighted; a trace that reaches inside it reads those zeros.
+
+Use linear interpolation for every sample, both of velocities during the traces and of the advected components in steps (1) and (2). Interpolate in the sampled array's own index space: subtract that field's staggered offset (section 2) from the grid-unit query point, then clamp each coordinate of the result to [1e-4, dim-1-1e-4], where dim is the sampled array's extent along that axis, before computing the weights, so that the stencil always lies in the field. Do not directly use raw grid values, even if the query position coincides with grid points -- the one exception is p_old[ x ] in step (3), which is defined above as the array element.
+
+Compute the interpolation weights yourself, in FP32. The texture unit's linear filtering is not an implementation of this: it carries the interpolation weight in eight fractional bits, so a sample can be wrong by 2^-9 of the difference between neighbouring values -- far larger than FP32 rounding, and invisible to a constant field, which any weights summing to one reproduce exactly.
+
+--- the projection operator ---
+
+P( u ) removes the divergence of a velocity field. A solid wall runs along all six faces of the domain, and a solid obstacle stands inside it. The two are the same condition -- no fluid crosses either -- and they are written the same way.
+
+The obstacle does not follow cell boundaries, so it is discretised with cut cells. Alongside the velocity you are given three more fields, with exactly the shapes of the three velocity components, holding for each MAC face the fraction of its area open to fluid:
+
+    w_x: (res_x+1, res_y, res_z)
+    w_y: (res_x, res_y+1, res_z)
+    w_z: (res_x, res_y, res_z+1)
+
+A face wholly in fluid carries one, a face wholly inside the solid carries zero, and a face the surface crosses carries the fraction between. The six sides of the box carry zero as well, so the wall needs no separate case. These weights are fixed for the whole step: the solid does not move.
+
+Re-imposing the no-flux condition means setting every closed face of the field to zero -- u_x[i,j,k] wherever w_x[i,j,k] is zero, and likewise for u_y and u_z. That is done after every advection, and it is what makes the system below solvable.
+
+The divergence of a cell is the flux through its six faces, each weighted by the fraction of that face open to fluid, taken undivided:
+
+    D  =  ( w_x[i+1,j,k] u_x[i+1,j,k]  -  w_x[i,j,k] u_x[i,j,k] )
+       +  ( w_y[i,j+1,k] u_y[i,j+1,k]  -  w_y[i,j,k] u_y[i,j,k] )
+       +  ( w_z[i,j,k+1] u_z[i,j,k+1]  -  w_z[i,j,k] u_z[i,j,k] )
+
+and the system solved for a scaled pressure q, over every cell, is
+
+    ( sum of the cell's six face weights ) * q_c
+        -  sum over the six neighbours of  w_f * q_n   =   -D_c
+
+where w_f is the weight of the face the cell shares with that neighbour. A face on the outside of the grid has no neighbour and carries weight zero in any case, so it contributes to neither side of that line: no flux across it, and no value prescribed beyond it. The same line says the same thing about the solid, with the fraction in place of the choice between all and nothing.
+
+A cell every one of whose faces is closed lies wholly inside the solid. Its row is empty, it is not an unknown, and q is zero there. No face is open by a fraction between zero and 1e-2: one that would be is closed instead, so the diagonal of every row that is an unknown is bounded away from zero.
+
+The boundary condition is therefore pure Neumann, on the obstacle as on the walls, and that has consequences the solver has to respect rather than work around.
+
+Every row of A sums to zero, so A annihilates any function that is constant over the cells that are unknowns, and A is singular with a one-dimensional null space spanned by that function. Two things follow.
+
+The right-hand side is compatible: with the no-flux condition imposed, the weighted divergences telescope and D sums to zero over the grid, so a solution exists. In FP32 that sum is zero only to rounding, and the component of the iterate along the null space must not be allowed to grow as the iteration proceeds.
+
+The solution is determined only up to an additive constant. That constant never reaches the answer -- the correction below is a difference of q, and adding a constant to q changes nothing -- so no particular representative is required, only that the iteration stays bounded.
+
+Solve from a zero initial guess, iterating until the relative residual is below the given tolerance:
+
+    || A q - b ||_2  /  || b ||_2   <   tol
+
+The choice of solver and preconditioner is yours, as is everything about how the system is stored; what is fixed is the system above and the tolerance it is solved to.
+
+Then correct the velocity. Across every open face interior to the domain -- every face with w_x[i,j,k] > 0, and likewise for the other two --
+
+    u_x[i,j,k]  <-  u_x[i,j,k]  -  ( q[i,j,k] - q[i-1,j,k] )
+
+and likewise for u_y along j and u_z along k. Closed faces are left at the zero the no-flux condition gave them. The weight enters the divergence and the matrix, not this difference.
+
+Writing the pressure in this scaled form is what keeps the timestep, the grid spacing and the density out of the step: q carries them, it has the units of a velocity, and the correction above is a plain difference. A q that satisfied the system exactly would leave every cell with zero weighted divergence.
+
+Note what has to be finished before what. Each advection and each projection reads the whole field the stage before it produced, and the two steps inside an advection are ordered the same way, so none of those can be fused into a single pass over the grid; only the pointwise operations -- the reflection and the re-imposed no-flux condition -- can be folded into a neighbouring pass. The two projections are separate solves; nothing about the first is reusable in the second beyond whatever the implementation chooses to keep allocated.
+
+2. Grid Layout
+
+Use a MAC grid (staggered grid):
+- u_x: stored on x-faces, shape (res_x+1, res_y, res_z)
+- u_y: stored on y-faces, shape (res_x, res_y+1, res_z)
+- u_z: stored on z-faces, shape (res_x, res_y, res_z+1)
+
+The three face-weight fields share those shapes exactly, one weight per face.
+
+The cell resolution (res_x, res_y, res_z) is inferred from these shapes. Every one of these arrays is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (x, y) run contiguously in memory over z. That is the layout the caller passes in and expects back. The staggered offsets of each face-centered field are:
+- u_x offset (0.0, 0.5, 0.5)
+- u_y offset (0.5, 0.0, 0.5)
+- u_z offset (0.5, 0.5, 0.0)
+When sampling a component at a grid-unit position, subtract that field's own
+offset from the query point to get its position in the array's index space,
+and interpolate there. That applies to the transporting velocity during a
+trace, to p_old in step (1), and to p_hat in step (2), which carries the offset
+of the component it holds.
+
+The outputs o_x, o_y and o_z have the shapes of u_x, u_y and u_z and hold the velocity field after the step, u_out.
+
+The physical domain length len_y comes alongside, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. The timestep dt and the tolerance tol the pressure systems are solved to are given too.
+
+A valid input has res_x, res_y and res_z each at least 2; finite dt > 0, len_y > 0 and tol > 0; finite velocity fields that are zero on every face whose weight is zero; and face weights in [0, 1] as described in section 1. A projection whose right-hand side is zero leaves the field unchanged.
+
+3. Interface
+
+Fill in the implementation in the single file mc_r_gen.cu and build it into the Python extension mc_r_gen.so with the provided xmake.lua. The file already defines the `McR` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_mc_r.py, whose `run(folder, name)` builds the benchmark's input velocity field and face weights and drives one compiled module, so you can call `run(".", "mc_r_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the step in full. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Every field the step needs beyond the six it is given -- the intermediate of a MacCormack pass, the fields the five stages hand to each other, the pressure and whatever the solver wants -- must be allocated by your implementation, in `allocate()` (or in `compute()`, where the allocation is timed). The caller supplies only the three velocity fields, the three face-weight fields and the three output fields.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including both advections with their intermediate passes, both pressure solves, the reflection and the corrections, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the results must be written into the output device buffers, from which `output()` copies them, rather than saved to o_x.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

@@ -1,0 +1,244 @@
+#include <cuda_runtime.h>
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace py = pybind11;
+
+namespace gen_impl
+{
+
+    // Transfers particle mass and momentum onto a cell-centered grid with a
+    // quadratic B-spline kernel, applies the particles' elastic force (fixed
+    // corotated model), and converts the result to grid velocity -- the P2G
+    // half of an MPM step. The kernel, its derivative, the constitutive model
+    // and the update formula are specified in the task description; this block
+    // only pins the array formats.
+    //
+    // --- input format ------------------------------------------------------
+    // The particle arrays are float32 and C-contiguous, so a row runs
+    // contiguously over particles:
+    //
+    //   par_p[c, n]  shape (3, num_particles): position of particle n along
+    //                axis c (rows 0/1/2 = x/y/z), in physical units
+    //   par_u[c, n]  shape (3, num_particles): velocity of particle n
+    //   par_F[r, n]  shape (9, num_particles): deformation gradient of
+    //                particle n; row 3*a + b holds F[a][b], a and b over
+    //                x, y, z
+    //
+    // The particle count is inferred from these shapes; the three arrays must
+    // agree. The scalars are the cell resolution (res_x, res_y, res_z), the
+    // physical y-length len_y, the timestep dt, the Lame parameters mu and la
+    // (la stands for lambda, which C++ reserves), the particle mass p_mass and
+    // the particle rest volume p_vol. Dividing a position by ds = len_y /
+    // res_y puts it in grid units, from which the base cell of a particle's
+    // 3x3x3 stencil is floor(x_g - 1) along each axis.
+    //
+    // --- output format -----------------------------------------------------
+    // Three float32 arrays of shape (res_x, res_y, res_z) holding the grid
+    // velocity after the force update, zero at any cell whose accumulated
+    // mass is zero. Nothing is written to disk: the caller supplies the
+    // destination arrays and output() fills them.
+
+    // Throws a Python exception for a failed CUDA call.
+    inline void ck(cudaError_t e, const char *what)
+    {
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    }
+
+    class P2gMpm
+    {
+    public:
+        // ===== Fixed: do not modify input(), exec(), output(), the destructor,
+        // ck(), the bindings or the members input() sets. =====
+
+        // (1) input: validate the arrays, keep the scalars, copy each input
+        // array into a device buffer of the same layout, allocate a device
+        // buffer for each output, then call allocate().
+        void input(py::array_t<float, py::array::c_style> par_p,
+                   py::array_t<float, py::array::c_style> par_u,
+                   py::array_t<float, py::array::c_style> par_F,
+                   int res_x,
+                   int res_y,
+                   int res_z,
+                   float len_y,
+                   float dt,
+                   float mu,
+                   float la,
+                   float p_mass,
+                   float p_vol)
+        {
+            auto bp = par_p.request(), bu = par_u.request(), bF = par_F.request();
+            if (bp.ndim != 2 || bp.shape[0] != 3)
+                throw std::runtime_error("par_p must have shape (3, num_particles)");
+            if (bu.ndim != 2 || bu.shape[0] != 3 || bu.shape[1] != bp.shape[1])
+                throw std::runtime_error("par_u must have shape (3, num_particles)");
+            if (bF.ndim != 2 || bF.shape[0] != 9 || bF.shape[1] != bp.shape[1])
+                throw std::runtime_error("par_F must have shape (9, num_particles)");
+            if (res_x <= 0 || res_y <= 0 || res_z <= 0)
+                throw std::runtime_error("resolution must be positive");
+            if (!(len_y > 0.0f))
+                throw std::runtime_error("len_y must be positive");
+            num_particles_ = static_cast<int>(bp.shape[1]);
+            res_x_ = res_x;
+            res_y_ = res_y;
+            res_z_ = res_z;
+            num_cells_ = static_cast<size_t>(res_x) * res_y * res_z;
+            len_y_ = len_y;
+            dt_ = dt;
+            mu_ = mu;
+            la_ = la;
+            p_mass_ = p_mass;
+            p_vol_ = p_vol;
+
+            const size_t pbytes = sizeof(float) * num_particles_;
+            const size_t gbytes = sizeof(float) * num_cells_;
+            ck(cudaMalloc(&d_par_p_, 3 * pbytes), "cudaMalloc par_p");
+            ck(cudaMalloc(&d_par_u_, 3 * pbytes), "cudaMalloc par_u");
+            ck(cudaMalloc(&d_par_F_, 9 * pbytes), "cudaMalloc par_F");
+            ck(cudaMalloc(&d_o_x_, gbytes), "cudaMalloc o_x");
+            ck(cudaMalloc(&d_o_y_, gbytes), "cudaMalloc o_y");
+            ck(cudaMalloc(&d_o_z_, gbytes), "cudaMalloc o_z");
+            ck(cudaMemcpy(d_par_p_, bp.ptr, 3 * pbytes, cudaMemcpyHostToDevice), "H2D par_p");
+            ck(cudaMemcpy(d_par_u_, bu.ptr, 3 * pbytes, cudaMemcpyHostToDevice), "H2D par_u");
+            ck(cudaMemcpy(d_par_F_, bF.ptr, 9 * pbytes, cudaMemcpyHostToDevice), "H2D par_F");
+
+            allocate();
+            ck(cudaDeviceSynchronize(), "input");
+        }
+
+        // (2) exec: run compute() between two CUDA events and return the GPU
+        // time in milliseconds. The device is synchronized before the stop
+        // event, so every piece of GPU work compute() issues is timed.
+        float exec()
+        {
+            cudaEvent_t start, stop;
+            ck(cudaEventCreate(&start), "cudaEventCreate");
+            ck(cudaEventCreate(&stop), "cudaEventCreate");
+            ck(cudaEventRecord(start), "cudaEventRecord");
+
+            compute();
+
+            ck(cudaDeviceSynchronize(), "compute");
+            ck(cudaEventRecord(stop), "cudaEventRecord");
+            ck(cudaEventSynchronize(stop), "cudaEventSynchronize");
+            ck(cudaGetLastError(), "compute");
+
+            float elapsed_ms = 0.0f;
+            ck(cudaEventElapsedTime(&elapsed_ms, start, stop), "cudaEventElapsedTime");
+            cudaEventDestroy(start);
+            cudaEventDestroy(stop);
+            return elapsed_ms;
+        }
+
+        // (3) output: copy the output device buffers into the provided numpy
+        // arrays, each of shape (res_x, res_y, res_z).
+        void output(py::array_t<float, py::array::c_style> o_x,
+                    py::array_t<float, py::array::c_style> o_y,
+                    py::array_t<float, py::array::c_style> o_z)
+        {
+            auto bx = o_x.request(), by = o_y.request(), bz = o_z.request();
+            auto grid = [&](const py::buffer_info &b)
+            {
+                return b.ndim == 3 && b.shape[0] == res_x_ && b.shape[1] == res_y_ &&
+                       b.shape[2] == res_z_;
+            };
+            if (!grid(bx))
+                throw std::runtime_error("o_x must have shape (res_x, res_y, res_z)");
+            if (!grid(by))
+                throw std::runtime_error("o_y must have shape (res_x, res_y, res_z)");
+            if (!grid(bz))
+                throw std::runtime_error("o_z must have shape (res_x, res_y, res_z)");
+            const size_t gbytes = sizeof(float) * num_cells_;
+            ck(cudaMemcpy(bx.ptr, d_o_x_, gbytes, cudaMemcpyDeviceToHost), "D2H o_x");
+            ck(cudaMemcpy(by.ptr, d_o_y_, gbytes, cudaMemcpyDeviceToHost), "D2H o_y");
+            ck(cudaMemcpy(bz.ptr, d_o_z_, gbytes, cudaMemcpyDeviceToHost), "D2H o_z");
+        }
+
+        ~P2gMpm()
+        {
+            release();
+            cudaFree(d_par_p_);
+            cudaFree(d_par_u_);
+            cudaFree(d_par_F_);
+            cudaFree(d_o_x_);
+            cudaFree(d_o_y_);
+            cudaFree(d_o_z_);
+        }
+
+    private:
+        // ----- Set by input(): read them, do not reassign them. -----
+        int num_particles_ = 0;
+        int res_x_ = 0, res_y_ = 0, res_z_ = 0;
+        size_t num_cells_ = 0; // res_x * res_y * res_z
+        float len_y_ = 0.0f, dt_ = 0.0f, mu_ = 0.0f, la_ = 0.0f;
+        float p_mass_ = 0.0f, p_vol_ = 0.0f;
+
+        // Input device buffers, laid out exactly as par_p, par_u and par_F:
+        // float32, (3, num_particles), (3, num_particles) and
+        // (9, num_particles), row-major. compute() may overwrite them.
+        float *d_par_p_ = nullptr;
+        float *d_par_u_ = nullptr;
+        float *d_par_F_ = nullptr;
+
+        // Output device buffers, laid out exactly as o_x, o_y and o_z:
+        // float32, (res_x, res_y, res_z), row-major. compute() writes the
+        // result here.
+        float *d_o_x_ = nullptr;
+        float *d_o_y_ = nullptr;
+        float *d_o_z_ = nullptr;
+
+        // ===== Implement below. You may add members, device functions and
+        // kernels. =====
+
+        // allocate(): called once, at the end of input(). Allocate the extra
+        // memory compute() needs (device memory with cudaMalloc or its
+        // variants, pinned host memory with cudaMallocHost), sized from
+        // num_particles_, the grid resolution and the scalar parameters.
+        // Allocation only: no kernel launches, copies, memsets or other GPU
+        // work, no device, stream or kernel configuration, no creation of
+        // streams, events, CUDA graphs or library handles, and nothing that
+        // reads the input data. Size queries that launch nothing and read-only
+        // property queries are fine. Storage sized by the input data belongs
+        // in compute() (timed), or reserve a bound here.
+        void allocate() {}
+
+        // compute(): the whole transfer, run between exec()'s CUDA events.
+        // Read the input device buffers, write the output device buffers. All
+        // of the algorithm's work happens here, on every call.
+        void compute() {}
+
+        // release(): free what allocate() allocated. Called by the destructor.
+        void release() {}
+    };
+
+} // namespace gen_impl
+
+PYBIND11_MODULE(p2g_mpm_gen, m)
+{
+    m.doc() = "pybind11 + CUDA: MPM particle-to-grid transfer with elastic force";
+
+    py::class_<gen_impl::P2gMpm>(m, "P2gMpm")
+        .def(py::init<>())
+        .def("input", &gen_impl::P2gMpm::input,
+             py::arg("par_p"), py::arg("par_u"), py::arg("par_F"),
+             py::arg("res_x"), py::arg("res_y"), py::arg("res_z"),
+             py::arg("len_y"), py::arg("dt"), py::arg("mu"), py::arg("la"),
+             py::arg("p_mass"), py::arg("p_vol"),
+             "Input the particle positions par_p, velocities par_u and "
+             "deformation gradients par_F, set the cell resolution, len_y (ds "
+             "= len_y / res_y), the timestep dt, the Lame parameters mu and "
+             "la, the particle mass p_mass and rest volume p_vol, copy the "
+             "arrays to the device, keep the scalars, and allocate.")
+        .def("exec", &gen_impl::P2gMpm::exec,
+             "Run the particle-to-grid transfer and elastic force update on "
+             "the GPU and return the GPU time in milliseconds (measured with "
+             "CUDA events around compute()).")
+        .def("output", &gen_impl::P2gMpm::output,
+             py::arg("o_x"), py::arg("o_y"), py::arg("o_z"),
+             "Output the grid velocity u_x, u_y, u_z fields back into numpy "
+             "arrays, zero where no mass was accumulated.");
+}

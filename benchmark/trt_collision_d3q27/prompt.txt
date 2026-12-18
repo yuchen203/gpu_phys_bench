@@ -1,0 +1,95 @@
+Implement the two-relaxation-time (TRT) collision step of a lattice Boltzmann (LBM) solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_trt_collision_d3q27.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A lattice Boltzmann solver stores, in every cell, a set of distribution functions -- the amount of fluid moving along each of a fixed set of lattice directions. A timestep is two halves: streaming, which shifts each distribution to the neighbouring cell it points at, and collision, which relaxes the distributions in each cell toward local equilibrium. This is the collision half, on the D3Q27 lattice.
+
+Collision is entirely local. Every cell is relaxed using only the twenty-seven numbers stored in that cell, and no cell ever reads another. There is no neighbour, no stencil and no streaming step anywhere in this task; a cell's index is never used for anything but finding its own data.
+
+Writing f_i for the distribution along lattice direction i, each cell's density and velocity are the zeroth and first moments of its distributions,
+
+    rho = sum over i of  f_i
+    u   = ( sum over i of  c_i * f_i ) / rho
+
+where c_i is the lattice velocity of direction i, listed in section 2. The equilibrium distribution is the standard second-order expansion,
+
+    f_i^eq = w_i * rho * ( 1 + 3 (c_i . u) + 4.5 (c_i . u)^2 - 1.5 (u . u) )
+
+with w_i the lattice weight of direction i, also listed in section 2. The factors 3, 4.5 and 1.5 are the usual ones for a lattice whose speed of sound squared is 1/3; everything here is in lattice units, so no grid spacing or timestep appears.
+
+TRT collision then relaxes two parts of the distribution at two different rates. Every direction i has an opposite direction, written i* below, whose lattice velocity is -c_i. Splitting both the distribution and its equilibrium into a part symmetric under that reversal and a part antisymmetric under it,
+
+    f_i^+   = ( f_i + f_i* ) / 2          f_i^-   = ( f_i - f_i* ) / 2
+    f_i^eq+ = ( f_i^eq + f_i*^eq ) / 2    f_i^eq- = ( f_i^eq - f_i*^eq ) / 2
+
+the post-collision distribution is
+
+    f_i^post = f_i - omega_plus * ( f_i^+ - f_i^eq+ ) - omega_minus * ( f_i^- - f_i^eq- )
+
+with the two relaxation rates omega_plus and omega_minus given as inputs. The symmetric rate is the one tied to the fluid's viscosity; the antisymmetric rate is free, and being able to choose it independently is the whole point of the model.
+
+Direction 0 is its own opposite, since c_0 is the zero vector. Its antisymmetric part is therefore zero, as is that of its equilibrium, and its collision reduces to f_0 - omega_plus * (f_0 - f_0^eq). No special case is needed for it: the formulas above give exactly that when i* = i.
+
+One property is worth knowing as a check on an implementation. When omega_plus and omega_minus are equal, the two terms recombine, since f_i^+ + f_i^- is f_i and f_i^eq+ + f_i^eq- is f_i^eq, and the whole thing collapses to the single-relaxation-time form f_i - omega * (f_i - f_i^eq).
+
+2. The Lattice
+
+D3Q27: twenty-seven directions. They are numbered as follows, and the numbering is part of the specification -- row i of the input array holds the distributions for direction i, so a different ordering is a different answer.
+
+    i    c_i            w_i        i*
+    0    ( 0,  0,  0)   8/27        0
+    1    ( 1,  0,  0)   2/27        2
+    2    (-1,  0,  0)   2/27        1
+    3    ( 0,  1,  0)   2/27        4
+    4    ( 0, -1,  0)   2/27        3
+    5    ( 0,  0,  1)   2/27        6
+    6    ( 0,  0, -1)   2/27        5
+    7    ( 1,  1,  0)   1/54        8
+    8    (-1, -1,  0)   1/54        7
+    9    ( 1, -1,  0)   1/54       10
+    10   (-1,  1,  0)   1/54        9
+    11   ( 1,  0,  1)   1/54       12
+    12   (-1,  0, -1)   1/54       11
+    13   ( 1,  0, -1)   1/54       14
+    14   (-1,  0,  1)   1/54       13
+    15   ( 0,  1,  1)   1/54       16
+    16   ( 0, -1, -1)   1/54       15
+    17   ( 0,  1, -1)   1/54       18
+    18   ( 0, -1,  1)   1/54       17
+    19   ( 1,  1,  1)   1/216      20
+    20   (-1, -1, -1)   1/216      19
+    21   ( 1,  1, -1)   1/216      22
+    22   (-1, -1,  1)   1/216      21
+    23   ( 1, -1,  1)   1/216      24
+    24   (-1,  1, -1)   1/216      23
+    25   (-1,  1,  1)   1/216      26
+    26   ( 1, -1, -1)   1/216      25
+
+The ordering pairs each direction with its opposite: direction 0 is its own opposite, and after that the opposite of an odd i is i + 1 and the opposite of an even i is i - 1. The weights sum to one, and the velocities are the zero vector, the six face directions, the twelve edge directions and the eight corner directions of a cube. The weights belong to this velocity set and to no other: the same face and edge directions carry different weights on a lattice that leaves the corners out, so a weight table is not transferable between velocity sets.
+
+3. Cells
+
+The input is one set of distributions per cell:
+- par_f, shape (27, num_cells), the distribution functions
+
+Row i holds direction i for every cell, so a row runs contiguously over cells. The cell count is inferred from that shape; the first axis is always 27. The cells are not given any spatial arrangement, because collision does not need one -- nothing in the scheme refers to where a cell is, only to what it holds.
+
+Alongside the distributions are the two relaxation rates omega_plus and omega_minus. A valid input has a positive density rho in every cell.
+
+The output o_f is the post-collision distributions, shape (27, num_cells), with row i holding direction i and cells in the same order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file trt_collision_d3q27_gen.cu and build it into the Python extension trt_collision_d3q27_gen.so with the provided xmake.lua. The file already defines the `TrtCollisionD3Q27` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the scalar parameters in members, copies the array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_trt_collision_d3q27.py, whose `run(folder, name)` builds an example input distribution set and drives one compiled module, so you can call `run(".", "trt_collision_d3q27_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the cell count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire collision step. It reads the input device buffer, which it may overwrite, and writes the result into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the collision must run inside `compute()`, on every call -- including any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the post-collision distributions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

@@ -1,0 +1,43 @@
+Implement a signed distance field built from particles in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_particle_sdf.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+- Every particle carries a sphere of radius r = 0.5 * ds centred on it, and the surface is the union of those spheres. The signed distance to a union is the minimum over its members, so at a sample point x
+
+    phi(x) = min over particles p of ( |x - x_p| - r )
+
+  which is negative inside a sphere and positive outside.
+- Clamp the result to [-3 * ds, 3 * ds]. Since phi is never below -r = -0.5 * ds, only the upper bound can take effect: a sample farther than 3 * ds from every sphere holds exactly 3 * ds, which is why a particle more than 3 * ds + r from a sample can be skipped without changing the answer.
+
+2. Grid Layout
+
+The field is a single cell-centered scalar array of shape (res_x, res_y, res_z). Cell (i, j, k) is sampled at its centre, so in grid units its sample point is
+
+    (i + 0.5, j + 0.5, k + 0.5)
+
+and in physical units that times ds. There is no staggering: one field, one sample point per cell.
+
+3. Particles
+
+The input is a set of particle positions:
+- par_p, shape (3, num_particles), particle positions in physical units
+
+The particle count is inferred from that shape. The cell resolution (res_x, res_y, res_z) and the physical domain length len_y are given alongside it, and the grid spacing follows as ds = len_y / res_y, with the x and z directions assumed to have the same spacing. Particle positions are in physical units, so dividing by ds puts them in grid units. The grid is not periodic: distances are plain Euclidean distances. A valid input has at least one particle, and every particle lies inside the domain, [0, res_x * ds] x [0, res_y * ds] x [0, res_z * ds].
+
+The output o_sdf is the clamped signed distance field, shape (res_x, res_y, res_z): o_sdf[i, j, k] is the value at the centre of cell (i, j, k), as laid out in section 2.
+
+4. Interface
+
+Fill in the implementation in the single file particle_sdf_gen.cu and build it into the Python extension particle_sdf_gen.so with the provided xmake.lua. The file already defines the `ParticleSdf` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds and where a cell's sample point sits -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the resolution and the scalar parameter in members, copies the array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_particle_sdf.py, whose `run(folder, name)` builds an example particle set and drives one compiled module, so you can call `run(".", "particle_sdf_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle count, the cell resolution and len_y. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire computation. It reads the input device buffer, which it may overwrite, and writes the field into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the computation must run inside `compute()`, on every call -- including whatever search structure the computation needs, the initialization of the field, any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the field must be written into the output device buffer, from which `output()` copies it, rather than saved to o_sdf.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

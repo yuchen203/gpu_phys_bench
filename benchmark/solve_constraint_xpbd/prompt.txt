@@ -1,0 +1,95 @@
+Implement the constraint solve of an XPBD (extended position-based dynamics) mass-spring simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_solve_constraint_xpbd.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+The solve enforces a set of distance constraints on the particles by moving them. It is the inner loop of an XPBD step: the prediction that produced these positions has already happened, and what remains is to project them onto the constraints. Nothing here integrates anything -- no velocity is read, none is written, and the positions the solve is given are the positions it starts from.
+
+A mass-spring system is a set of particles joined in pairs by springs, and each spring prefers a separation of its own. Every particle carries the same mass, and it is taken to be one, so the inverse mass w of every particle is also one.
+
+The constraint. Spring s joins particles a_s and b_s and prefers the separation rest_len[s], so its constraint function is
+
+    C_s(p) = | p[a_s] - p[b_s] |  -  rest_len[s]
+
+which is zero when the spring is at its rest length, positive when stretched and negative when compressed. Writing
+
+    d_s = p[a_s] - p[b_s]        r_s = | d_s |        n_s = d_s / r_s
+
+the gradient of C_s is n_s with respect to p[a_s] and -n_s with respect to p[b_s]. Where r_s is zero the direction is undefined; such a spring contributes nothing to that iteration and its multiplier is left unchanged.
+
+The compliance. A spring is not rigid, and this is what separates XPBD from position-based dynamics. The compliance of a spring is the reciprocal of its stiffness, and what appears in the solve is that compliance divided by the square of the timestep,
+
+    alpha = 1 / stiff            alphaTilde = alpha / dt^2
+
+That is the only thing dt is for here. This routine does not integrate, so the timestep enters solely through the compliance, and stiff and dt are given separately rather than pre-combined only so that each keeps its own meaning. alphaTilde is fixed for the whole solve and is the same for every spring, and it is what makes the result a property of the material rather than of how many iterations were run: a solver that dropped it would be doing position-based dynamics, whose stiffness depends on the iteration count, rather than XPBD, whose stiffness does not.
+
+The multiplier. Each spring carries a scalar Lagrange multiplier lambda_s, which records the total impulse that spring has applied so far. Every lambda_s is zero when the solve begins. It is not an input, it is not carried in from anywhere, and it is not reset between iterations -- it accumulates across all num_iters of them.
+
+Write p_k for the positions at the start of iteration k, with p_0 the positions given as input, and repeat the following num_iters times.
+
+Every spring independently computes the increment to its own multiplier,
+
+    deltaLambda_s = ( - C_s(p_k) - alphaTilde * lambda_s ) / ( w[a_s] + w[b_s] + alphaTilde )
+
+with w = 1 for every particle, so the denominator is 2 + alphaTilde. That increment is added to the multiplier,
+
+    lambda_s  <-  lambda_s + deltaLambda_s
+
+and it moves the two particles in opposite directions along n_s,
+
+    the contribution to a_s is  + w[a_s] * deltaLambda_s * n_s
+    the contribution to b_s is  - w[b_s] * deltaLambda_s * n_s
+
+Both C_s and n_s are evaluated at p_k, the positions the iteration began with.
+
+Every spring proposes a correction to each of its endpoints, and a particle belonging to many springs receives many proposals at once. They are applied together, averaged over the springs that made them and then under-relaxed:
+
+    dp[i]  =  the sum of the contributions above over every spring particle i belongs to
+
+    p_(k+1)[i]  =  p_k[i]  +  relax * dp[i] / count[i]
+
+where count[i] is the number of springs particle i belongs to. A particle belonging to no spring receives no contribution and is not moved: it keeps the position it was given, and no division by zero arises.
+
+Dividing by count[i] is not decoration and it is not the same as folding it into relax. It is what makes the iteration stable: each particle's correction is shared out over the springs pulling on it rather than summed as though each were acting alone. Without it this iteration can diverge even at relax = 1, and the under-relaxation that would be needed to tame it instead changes the answer the iteration converges to.
+
+After the last iteration report the positions. There is nothing else to report: no velocity is computed here, and the multipliers are internal to the solve.
+
+The number of iterations is fixed and given, and it is part of the answer rather than a matter of convergence. Running more of them would move the result: the iteration converges, but num_iters iterations is what the solve is defined to be.
+
+Everything an iteration computes reads the state that iteration began with. No particle's position may be overwritten while any of that still remains to be formed from it, and in particular the constraints above are all evaluated at p_k, not at positions some other spring has already had corrected. This is what makes the answer independent of the order the springs happen to be stored in, and it is required: applying each spring's correction the moment it is computed, so that later springs in the list see earlier ones' work, would make the result depend on an ordering that section 2 explicitly does not fix.
+
+Nothing prescribes the order in which the terms of any sum are accumulated, and floating-point addition is not associative, so implementations that accumulate in different orders will differ in the last few digits. That is expected and allowed.
+
+2. Springs
+
+The springs are given as a list, in no particular order:
+- spring, shape (2, num_springs), the two particle indices of each spring
+- rest_len, shape (num_springs,), the preferred separation of each spring
+
+spring[0, s] and spring[1, s] are a_s and b_s. They are always two different particles, so no spring joins a particle to itself. Every index is in range. A particle may belong to any number of springs, including none, and the number varies from particle to particle.
+
+Nothing about the ordering of the list is promised or required. Springs that share a particle may appear anywhere in it, and the list is not sorted, grouped or otherwise arranged to be convenient. Nothing in the specification prescribes how the corrections are gathered onto the particles, nor how count[i] is obtained; those choices are yours.
+
+3. Particles
+
+The input is a set of particle positions:
+- par_p, shape (3, num_particles), particle positions, already predicted
+
+The particle count is inferred from that shape, and the spring count from the shapes in section 2. Alongside them are the stiffness stiff, the timestep dt, the iteration count num_iters, and the under-relaxation factor relax. A valid input has stiff > 0, dt > 0, num_iters >= 1, relax > 0 and every rest_len[s] > 0, besides the guarantees on the springs given in section 2.
+
+The output, o_p, is the particle positions after the solve, shape (3, num_particles), in the same particle order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file solve_constraint_xpbd_gen.cu and build it into the Python extension solve_constraint_xpbd_gen.so with the provided xmake.lua. The file already defines the `SolveConstraintXpbd` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_solve_constraint_xpbd.py, whose `run(folder, name)` builds the benchmark's input system and drives one compiled module, so you can call `run(".", "solve_constraint_xpbd_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the particle and spring counts and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire solve. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the solve must run inside `compute()`, on every call -- including whatever structure the spring gathering needs, whatever is counted or built once before the first iteration, every one of the num_iters iterations, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the updated positions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_p.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

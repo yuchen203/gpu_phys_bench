@@ -1,0 +1,104 @@
+Implement one full simulation step of a D3Q19 lattice Boltzmann (LBM) solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_lbm_d3q19.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A lattice Boltzmann solver stores, in every cell of a regular grid, a set of distribution functions -- the amount of fluid moving along each of a fixed set of lattice directions. A timestep is two halves, and this task is both of them:
+
+    1. collision, which relaxes each cell's distributions toward local equilibrium, using only what that cell holds
+    2. streaming, which carries each distribution to the neighbouring cell its direction points at
+
+in that order: the distributions that stream are the ones collision has already relaxed.
+
+Stage 1, collision. This is the two-relaxation-time (TRT) model, and it is entirely local: every cell is relaxed using only the nineteen numbers stored in that cell, and no cell reads another. Writing f_i for the distribution along direction i, each cell's density and velocity are the zeroth and first moments of its distributions,
+
+    rho = sum over i of  f_i
+    u   = ( sum over i of  c_i * f_i ) / rho
+
+where c_i is the lattice velocity of direction i, listed in section 2. The equilibrium distribution is the standard second-order expansion,
+
+    f_i^eq = w_i * rho * ( 1 + 3 (c_i . u) + 4.5 (c_i . u)^2 - 1.5 (u . u) )
+
+with w_i the lattice weight of direction i, also listed in section 2. The factors 3, 4.5 and 1.5 are the usual ones for a lattice whose speed of sound squared is 1/3; everything here is in lattice units, so no grid spacing or timestep appears.
+
+TRT then relaxes two parts of the distribution at two different rates. Every direction i has an opposite direction, written i* below, whose lattice velocity is -c_i. Splitting both the distribution and its equilibrium into a part symmetric under that reversal and a part antisymmetric under it,
+
+    f_i^+   = ( f_i + f_i* ) / 2          f_i^-   = ( f_i - f_i* ) / 2
+    f_i^eq+ = ( f_i^eq + f_i*^eq ) / 2    f_i^eq- = ( f_i^eq - f_i*^eq ) / 2
+
+the post-collision distribution is
+
+    f_i^post = f_i - omega_plus * ( f_i^+ - f_i^eq+ ) - omega_minus * ( f_i^- - f_i^eq- )
+
+with the two relaxation rates omega_plus and omega_minus given as inputs. The symmetric rate is the one tied to the fluid's viscosity; the antisymmetric rate is free, and being able to choose it independently is the whole point of the model.
+
+Direction 0 is its own opposite, since c_0 is the zero vector. Its antisymmetric part is therefore zero, as is that of its equilibrium, and its collision reduces to f_0 - omega_plus * (f_0 - f_0^eq). No special case is needed for it: the formulas above give exactly that when i* = i.
+
+Stage 2, streaming. Each post-collision distribution then travels one lattice step along its own direction,
+
+    f_out[i, x + c_i] = f_post[i, x]
+
+for every cell x and every direction i. Written the other way round, so that it says where each output value comes from rather than where each input value goes,
+
+    f_out[i, x] = f_post[i, x - c_i]
+
+which is the same statement. The grid is periodic in all three axes: a distribution leaving one face re-enters at the opposite face, so the subtraction wraps -- a coordinate of -1 means res - 1 for that axis, and a coordinate of res means 0. There is no wall, no bounce-back and no other boundary treatment anywhere in this task, and no cell is a special case. Direction 0 does not move, since c_0 is the zero vector.
+
+Streaming performs no arithmetic. It permutes the post-collision values: each output element is fed by exactly one of them and each of them feeds exactly one output element, so nothing is created, destroyed or combined in the second stage.
+
+The two stages are described one after the other because that is the order they happen in, not because the post-collision state has to be written down anywhere. What the task asks for is the state after both of them; how the work is organised in between is left to the implementation.
+
+One property is worth knowing as a check. Collision conserves mass and momentum exactly -- the post-collision distributions of a cell have the same rho and the same rho*u as the ones that went in -- and streaming only moves values about, so the totals of f and of c_i * f_i summed over the whole periodic grid are the same before and after the step.
+
+2. The Lattice
+
+D3Q19: nineteen directions. They are numbered as follows, and the numbering is part of the specification -- row i of the input array holds the distributions for direction i, so a different ordering is a different answer.
+
+    i    c_i            w_i        i*
+    0    ( 0,  0,  0)   1/3         0
+    1    ( 1,  0,  0)   1/18        2
+    2    (-1,  0,  0)   1/18        1
+    3    ( 0,  1,  0)   1/18        4
+    4    ( 0, -1,  0)   1/18        3
+    5    ( 0,  0,  1)   1/18        6
+    6    ( 0,  0, -1)   1/18        5
+    7    ( 1,  1,  0)   1/36        8
+    8    (-1, -1,  0)   1/36        7
+    9    ( 1, -1,  0)   1/36       10
+    10   (-1,  1,  0)   1/36        9
+    11   ( 1,  0,  1)   1/36       12
+    12   (-1,  0, -1)   1/36       11
+    13   ( 1,  0, -1)   1/36       14
+    14   (-1,  0,  1)   1/36       13
+    15   ( 0,  1,  1)   1/36       16
+    16   ( 0, -1, -1)   1/36       15
+    17   ( 0,  1, -1)   1/36       18
+    18   ( 0, -1,  1)   1/36       17
+
+The ordering pairs each direction with its opposite: direction 0 is its own opposite, and after that the opposite of an odd i is i + 1 and the opposite of an even i is i - 1. The weights sum to one, and the velocities are the zero vector, the six face directions and the twelve edge directions of a cube.
+
+3. Grid
+
+The input is one set of distributions per grid cell:
+- par_f, shape (19, res_x, res_y, res_z), the distribution functions
+
+par_f[i, x, y, z] is the distribution of the cell at grid coordinates (x, y, z) along lattice direction i. The array is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (i, x, y) run contiguously in memory over z. The grid resolution is inferred from the shape, and the three axes need not be equal.
+
+Alongside the distributions are the two relaxation rates omega_plus and omega_minus. A valid input has a positive density rho in every cell.
+
+The output o_f is the distributions after the full step, shape (19, res_x, res_y, res_z), indexed the same way as the input.
+
+4. Interface
+
+Fill in the implementation in the single file lbm_d3q19_gen.cu and build it into the Python extension lbm_d3q19_gen.so with the provided xmake.lua. The file already defines the `LbmD3Q19` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, stores the scalar parameters in members, copies the input array into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_lbm_d3q19.py, whose `run(folder, name)` builds an example input distribution set and drives one compiled module, so you can call `run(".", "lbm_d3q19_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffer, which it may overwrite, and writes the result into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the stepped distributions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

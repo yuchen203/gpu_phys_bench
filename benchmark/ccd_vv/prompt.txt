@@ -1,0 +1,96 @@
+Implement the vertex-vertex continuous collision detection of a cloth simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_ccd_vv.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A cloth solver proposes a new position for every vertex and then has to find out what the cloth ran into on the way there. Testing the proposed state alone is not enough: two vertices can be far apart before the step and far apart after it, having passed close by in between, and nothing about either state says so. This task asks the question the whole way along the step -- did these two vertices come within the cloth's thickness of each other, and if so when -- for every pair of vertices.
+
+Every vertex travels in a straight line from where it starts to where it is proposed to end, at a constant rate, over a step whose duration is taken as 1. Writing x for the start and y for the end, vertex i is at
+
+    p_i(t) = x_i + t * ( y_i - x_i )        for t in [0, 1]
+
+Two vertices are in contact when the distance between them is at most the thickness, which is given as an input. Unlike a query between a vertex and a face, or between two edges, there is no crossing to detect here: two moving points almost never meet exactly, so what is asked for is an approach to within a distance rather than a passage through anything. That distance is the whole of the geometry, and it makes this the cheapest of the collision primitives and the one there are the most of.
+
+Write the separation of the pair, which is linear in t,
+
+    D(t)  =  p_i(t) - p_j(t)  =  D0  +  t * dD
+
+with
+
+    D0 = x_i - x_j        dD = ( y_i - y_j ) - ( x_i - x_j )
+
+The pair is in contact when | D(t) | <= h, where h is the thickness. Comparing the squares rather than the lengths avoids a square root and leaves a quadratic,
+
+    g(t)  =  D(t) . D(t)  -  h^2  =  a t^2 + b t + c
+
+whose coefficients are
+
+    a = dD . dD
+    b = 2 * ( D0 . dD )
+    c = D0 . D0  -  h^2
+
+and the pair's time of impact is the smallest t in [0, 1] at which g(t) <= 0. It is found as follows, and the procedure is part of the specification because the answer depends on it.
+
+  - If c <= 0 the pair is already within the thickness before the step begins, and the time of impact is 0.
+
+  - Otherwise, if b >= 0, there is no impact. The pair starts outside the thickness, so c > 0; a is a squared length and so is never negative; and the two roots of the quadratic therefore have product c / a >= 0 and sum -b / a <= 0, which leaves neither of them strictly positive. This is also what disposes of a pair that is not moving relative to each other at all: a = 0 means dD is the zero vector, which makes b zero too, so the rule above catches it and no separate case is needed.
+
+  - Otherwise, with
+
+        disc = b^2 - 4 a c
+
+    there is no impact when disc < 0: the pair approaches but never close enough.
+
+  - Otherwise, writing s for sqrt(disc) and
+
+        q = -( b - s ) / 2
+
+    which is positive because b is negative here, the two roots are q / a and c / q, and the first time the pair meets is
+
+        t = c / q
+
+    If t > 1 the pair meets after the end of the step and there is no impact.
+
+Two things about that last step are worth stating, because both are choices and the answer depends on them. It is the accurate arrangement: written the familiar way the first root is ( -b - s ) / ( 2 a ), and that subtraction loses digits whenever 4 a c is small next to b^2, which is exactly the case of a pair that grazes the thickness and is the case this query is about. Forming one root away from the cancellation and the other from the product of the two avoids it. And c / q is always the smaller of the two roots rather than merely usually: q^2 = ( b^2 + |b| s ) / 2 - a c, and disc >= 0 gives b^2 >= 4 a c, so q^2 >= a c, which is the statement that c / q <= q / a.
+
+A vertex is never tested against itself. Every other pair of vertices is tested, whatever the cloth's connectivity: no mesh topology is given and none is excluded. Note also that a, b and c are unchanged when i and j are swapped, since each is built from D0 and dD by products taken two at a time and both of those merely change sign, so a pair has one time of impact and it belongs to both of its vertices.
+
+The answer wanted for each vertex is the earliest time of impact it has with any other,
+
+    toi_i  =  min over all j not equal to i  ( the time of impact of that pair )
+
+taking the minimum over only those pairs that have one. A vertex with no impact at all reports 1, which is the end of the step: the step got that far without this vertex meeting anything.
+
+2. Neighbourhood
+
+The vertices occupy a bounded region of space whose extent is deliberately not an input, since everything above is written in terms of a pair of vertices, so any implementation that needs to know where the cloth is can read it off the positions themselves -- the start and the end positions both, since everything moves during the step.
+
+Nothing in the specification prescribes how candidate pairs are found. Testing every vertex against every other is correct and far too slow. Two things make the search here different from a query on the proposed state. A vertex is not at a point during the step but sweeps a segment, so a structure that narrows the search has to bound where each vertex travels rather than where it is. And a pair counts as touching at a distance rather than at a point, so a bound that only encloses the two segments is not enough on its own -- two vertices can be within the thickness while the segments they swept stay apart, and the thickness has to be allowed for somewhere in the search or those pairs are lost. The choice is yours as long as every pair with an impact contributes.
+
+3. Particles
+
+The input is a set of vertices, given at two instants:
+- par_x, shape (3, num_vertices), vertex positions at the start of the step
+- par_y, shape (3, num_vertices), proposed vertex positions at the end of the step
+
+par_x[c, i] is component c of vertex i's start position, c = 0, 1, 2 for x, y, z, and par_y the same for its end. The vertex count is inferred from those shapes, which must agree. Alongside them is the thickness h, passed as par_h, a single positive scalar.
+
+The output is one value per vertex:
+- o_toi, shape (num_vertices,), the earliest time of impact of that vertex, or 1 if it has none
+
+in the same vertex order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file ccd_vv_gen.cu and build it into the Python extension ccd_vv_gen.so with the provided xmake.lua. The file already defines the `CcdVv` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_ccd_vv.py, whose `run(folder, name)` builds the benchmark's input vertices and drives one compiled module, so you can call `run(".", "ccd_vv_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex count and the thickness. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire query. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the query must run inside `compute()`, on every call -- including whatever search structure the query needs and whatever it takes to find the extent of the vertices, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the times of impact must be written into the output device buffer, from which `output()` copies them, rather than saved to o_toi.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

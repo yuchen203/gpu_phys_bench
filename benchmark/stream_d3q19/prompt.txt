@@ -1,0 +1,77 @@
+Implement the streaming step of a D3Q19 lattice Boltzmann (LBM) solver in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_stream_d3q19.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A lattice Boltzmann solver stores, in every cell of a regular grid, a set of distribution functions -- the amount of fluid moving along each of a fixed set of lattice directions. A timestep is two halves: collision, which relaxes the distributions within each cell, and streaming, which moves them. This is the streaming half.
+
+Streaming is what makes the method a transport scheme: the fluid moving along direction i simply travels one lattice step in that direction. Every distribution is carried from the cell it is in to the neighbouring cell its direction points at,
+
+    f_out[i, x + c_i] = f_in[i, x]
+
+for every cell x and every direction i, where c_i is the lattice velocity of direction i, listed in section 2. Written the other way round, so that it says where each output value comes from rather than where each input value goes,
+
+    f_out[i, x] = f_in[i, x - c_i]
+
+which is the same statement.
+
+The grid is periodic in all three axes. A distribution leaving one face of the grid re-enters at the opposite face, so the subtraction above wraps: a coordinate of -1 means res - 1 for that axis, and a coordinate of res means 0. There is no wall, no bounce-back and no other boundary treatment anywhere in this task, and no cell is a special case.
+
+Direction 0 has c_0 equal to the zero vector, so its distributions do not move at all and row 0 of the output equals row 0 of the input.
+
+There is no arithmetic in this step. Not one of the values is added to, scaled or combined with any other; every number in the output is a number from the input, unchanged. What the step does is permute them, and the permutation is exact in both directions: each output element is fed by exactly one input element, and each input element feeds exactly one output element. So the output holds precisely the same nineteen times res_x times res_y times res_z values as the input, in different places -- an implementation that produces any value not present in its input has gone wrong, whatever else it got right.
+
+Note that the permutation is not one an implementation can safely perform in place by writing each value to its destination as it reads it, since the destination of one distribution is the source of another that may not have been read yet. The output is a separate array here, so this is a constraint on how the work is organised internally rather than on the result.
+
+2. The Lattice
+
+D3Q19: nineteen directions. They are numbered as follows, and the numbering is part of the specification -- row i of the input array holds the distributions for direction i, so a different ordering is a different answer.
+
+    i    c_i
+    0    ( 0,  0,  0)
+    1    ( 1,  0,  0)
+    2    (-1,  0,  0)
+    3    ( 0,  1,  0)
+    4    ( 0, -1,  0)
+    5    ( 0,  0,  1)
+    6    ( 0,  0, -1)
+    7    ( 1,  1,  0)
+    8    (-1, -1,  0)
+    9    ( 1, -1,  0)
+    10   (-1,  1,  0)
+    11   ( 1,  0,  1)
+    12   (-1,  0, -1)
+    13   ( 1,  0, -1)
+    14   (-1,  0,  1)
+    15   ( 0,  1,  1)
+    16   ( 0, -1, -1)
+    17   ( 0,  1, -1)
+    18   ( 0, -1,  1)
+
+The velocities are the zero vector, the six face directions and the twelve edge directions of a cube. The ordering pairs each direction with the one opposite it: direction 0 is its own opposite, and after that the opposite of an odd i is i + 1 and the opposite of an even i is i - 1. Nothing else about the lattice is needed here -- streaming moves the distributions and never weighs them, so the lattice weights play no part in this task.
+
+3. Grid
+
+The input is one set of distributions per grid cell:
+- par_f, shape (19, res_x, res_y, res_z), the distribution functions
+
+par_f[i, x, y, z] is the distribution of the cell at grid coordinates (x, y, z) along lattice direction i. The array is C-contiguous, so z is the fastest-varying axis: the cells of a fixed (i, x, y) run contiguously in memory over z. The grid resolution is inferred from the shape, and the three axes need not be equal.
+
+There are no other inputs. Streaming has no parameters: the lattice fixes the shifts, the grid is periodic, and nothing is scaled or timed.
+
+The output o_f is the streamed distributions, shape (19, res_x, res_y, res_z), indexed the same way as the input.
+
+4. Interface
+
+Fill in the implementation in the single file stream_d3q19_gen.cu and build it into the Python extension stream_d3q19_gen.so with the provided xmake.lua. The file already defines the `StreamD3Q19` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the array, copies it into a device buffer with the same layout, allocates a device buffer for the output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffer into the array it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_stream_d3q19.py, whose `run(folder, name)` builds an example input distribution set and drives one compiled module, so you can call `run(".", "stream_d3q19_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grid resolution. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shape, cannot be sized here: either reserve a bound computed from the grid resolution, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire streaming step. It reads the input device buffer, which it may overwrite, and writes the result into the output device buffer.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the streaming must run inside `compute()`, on every call -- including any conversion of the input buffer into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the streamed distributions must be written into the output device buffer, from which `output()` copies them, rather than saved to o_f.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

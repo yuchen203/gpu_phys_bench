@@ -1,0 +1,113 @@
+Implement one full timestep of a discrete element method (DEM) sand simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_dem.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A DEM sand simulator represents the grains as spheres and lets them push and rub on each other where they overlap. This task is one complete step of it: find which grains are touching, work out the force and the torque every contact produces, add gravity, and advance the position, the velocity and the spin of every grain.
+
+The grains are spheres of uniform density, so a grain's mass and its moment of inertia follow from its radius and are not passed in:
+
+    m = (4/3) * pi * r^3 * density
+    I = (2/5) * m * r^2
+
+with density given as an input.
+
+Stage 1, the contacts. Two grains touch when their spheres overlap. For an ordered pair (i, j) with i not equal to j, writing x for position, v for velocity, w for angular velocity and r for radius,
+
+    d     = x_i - x_j
+    dist  = | d |
+    delta = r_i + r_j - dist
+
+and the pair is in contact when delta > 0. A grain does not touch itself, and a pair at delta = 0 exactly -- spheres just grazing -- is not in contact and contributes nothing.
+
+For a pair that is in contact, the contact normal is the unit vector from j toward i,
+
+    n = d / dist
+
+The two grains touch at a point on the segment between their centres, and what matters is how fast the two pieces of material at that point are moving relative to each other. That is not simply the difference of the centre velocities, because a spinning grain carries its surface along:
+
+    v_rel = ( v_i - v_j )  -  ( r_i * w_i + r_j * w_j ) x n
+
+where x is the cross product. Split it into the part along the normal and the part across it,
+
+    v_n = v_rel . n            (a scalar, negative while the grains are approaching)
+    v_t = v_rel - v_n * n      (a vector, the sliding velocity)
+
+The normal force is a spring in the overlap and a dashpot in the approach speed, and grains push but never pull, so a contact whose dashpot would overwhelm its spring -- which happens late in a collision, while the two are separating -- is dropped rather than allowed to hold them together:
+
+    fn  = max( k_n * delta  -  gamma_n * v_n ,  0 )
+    F_n = fn * n
+
+The tangential force resists sliding and is limited by friction. Without the limit it would be a dashpot on the sliding velocity, gamma_t * |v_t|; Coulomb's law caps what a contact can carry at mu times the normal load. Taking the smaller of the two,
+
+    F_t = - min( gamma_t * |v_t| ,  mu * fn ) * ( v_t / |v_t| )       when |v_t| > 0
+    F_t = 0                                                           when |v_t| = 0
+
+Note that a contact whose fn came out zero carries no friction either, since the cap is then zero; no separate rule is needed for it.
+
+The force the pair exerts on grain i is F_ij = F_n + F_t, and by Newton's third law the force on grain j is -F_ij. The torque is the moment of that force about each grain's own centre. The contact point sits at x_i - r_i * n on grain i and at x_j + r_j * n on grain j, so the moments are ( -r_i * n ) x F_ij and ( r_j * n ) x ( -F_ij ). The normal part contributes nothing to either, because F_n is parallel to n and n x n is zero, so both reduce to the same expression with different radii. Accumulating over every contact a grain has,
+
+    F_i  =  sum over its contacts of  ( +/- F_ij )
+    T_i  =  sum over its contacts of  ( - r_i * ( n x F_t ) )
+
+with the sign of F_ij positive for the grain the normal points toward and negative for the other. Each contact -- each unordered pair of touching grains -- is counted once: swapping i and j reverses d, n, v_rel and v_t, so F_ji = -F_ij and the pair's two orderings describe the same contact, not two. Both grains of a sliding contact are spun the same way round, which is what friction does.
+
+Stage 2, gravity. It acts along -y with magnitude gravity, given as an input:
+
+    g = ( 0 , -gravity , 0 )
+
+Stage 3, the integration. Semi-implicit Euler, with the timestep dt given as an input:
+
+    v_i^new = v_i  +  dt * ( F_i / m_i  +  g )
+    w_i^new = w_i  +  dt * ( T_i / I_i )
+    x_i^new = x_i  +  dt * v_i^new
+
+Note which velocity moves the grain: the position is advanced with the velocity the step has just produced, not the one it started with. That is what makes the integrator semi-implicit rather than explicit, and it is the form a DEM code actually uses, because the explicit one pumps energy into a contact instead of taking it out. Gravity enters the velocity as an acceleration and is not multiplied by the mass and divided by it again; the two are the same number, but writing it as an acceleration is what makes it independent of the grain.
+
+Every force and every torque is computed from the state the step began with. No grain sees another grain's updated velocity or position, so the whole of stage 1 happens before any of stage 3, and the order the grains are processed in cannot change the answer.
+
+One property is worth knowing as a check. The contact forces sum to zero over the whole system, because every contact contributes equal and opposite forces to its two grains, so the only thing that changes the total momentum is gravity:
+
+    sum over i of  m_i * v_i^new   =   sum over i of  m_i * v_i   +   dt * g * sum over i of m_i
+
+exactly in exact arithmetic, and up to rounding in FP32, whatever the contacts did.
+
+2. Neighbourhood
+
+The grains occupy a bounded region of space. Its extent is deliberately not an input: nothing in the scheme refers to it, since every quantity above is written in terms of pairs of grains, so any implementation that needs to know where the grains are can read it off the positions themselves -- inside `compute()`, since `allocate()` may not read the input (see section 4). There is no wall, no floor and no boundary condition of any kind -- a grain at the edge of the pack simply has fewer neighbours.
+
+The radii are not all equal, so there is no single contact distance: whether two grains touch depends on the sum of their own two radii. An implementation that needs a length scale for a search structure can take one from the radii it is given; like the extent, it can only be read inside `compute()`, so a structure sized from the radii or the extent is sized there (see section 4).
+
+Nothing in the specification prescribes how contacts are found. Testing every pair is correct and far too slow; the usual approach is to bin the grains into a uniform grid, so that a grain's possible contacts all lie in its own cell and the ones around it. The choice is yours as long as every overlapping pair contributes.
+
+3. Particles
+
+The input is a set of grains:
+- par_p, shape (3, num_particles), positions
+- par_v, shape (3, num_particles), velocities
+- par_w, shape (3, num_particles), angular velocities
+- par_r, shape (num_particles,), radii
+
+The grain count is inferred from those shapes, which must agree. Alongside them are the spring constant k_n, the normal damping gamma_n, the tangential damping gamma_t, the friction coefficient mu, the density, the gravity magnitude and the timestep dt. A valid input has every radius > 0, density > 0, dt > 0, k_n, gamma_n, gamma_t and mu all >= 0, and no two grains at the same position, so dist > 0 for every pair in contact.
+
+The output is the state after the step, in the same grain order as the input:
+- o_p, shape (3, num_particles), positions
+- o_v, shape (3, num_particles), velocities
+- o_w, shape (3, num_particles), angular velocities
+
+A grain touching nothing still falls: it takes the gravity term and keeps its spin.
+
+4. Interface
+
+Fill in the implementation in the single file dem_gen.cu and build it into the Python extension dem_gen.so with the provided xmake.lua. The file already defines the `Dem` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_dem.py, whose `run(folder, name)` builds the benchmark's input grains and drives one compiled module, so you can call `run(".", "dem_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the grain count and the scalar parameters. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire step. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the step must run inside `compute()`, on every call -- including whatever neighbour structure the step needs, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the stepped state must be written into the output device buffers, from which `output()` copies it, rather than saved to o_p.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.

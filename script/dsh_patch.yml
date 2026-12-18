@@ -1,0 +1,72 @@
+# The dsh profile patch layer script/sandbox.sh installs for a --harness deepseek
+# run, as $DSH_HOME/profiles/headless/cordis.patch.yml. Rows are addressed by the
+# id the dsh-base bundle gives them, and the last layer wins -- in the throwaway
+# harness home sandbox.sh builds, nothing is layered after this one.
+
+# The model-facing web tool, off. This is the deepseek-side equivalent of
+# claude's --disallowedTools WebSearch WebFetch and of codex running without
+# --search: the built-in tool is gone, while a shell command can still reach the
+# network, which is what the web audit covers after the fact.
+- id: tool-web
+  disabled: true
+
+# The base gives a bash call 60s, which is short for the nvcc and xmake builds a
+# benchmark run is mostly made of -- a timed-out build would be scored as a
+# failure the model did not make. These are claude's and codex's budgets: two
+# minutes by default, ten if the model asks for more on a call it expects to be
+# slow.
+- id: bash-sandbox
+  config:
+    timeoutMs: 120000
+    maxTimeoutMs: 600000
+
+# The model the run is scored on. script/eval_single_harness.py --model passes it
+# through the sandbox as GSB_DSH_MODEL; with that unset this restates the
+# dsh-base default, so a run without --model is unchanged. A patch replaces the
+# whole config of the row it targets, which is why provider is repeated here.
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: !!js process.env.GSB_DSH_MODEL || 'deepseek-v4-flash'
+
+# How hard the model is asked to think, on the row that owns the DeepSeek
+# adapter's request defaults -- agent-default-model's patch config takes only a
+# provider and a model, so this is where an effort can be pinned at all.
+# script/eval_single_harness.py --effort passes it through the sandbox as
+# GSB_DSH_EFFORT; deepseek's ladder is off/low/high/max, and with the variable
+# unset this restates the adapter's own default, so a run without --effort is
+# unchanged. The row carries no config in dsh-base, so replacing it whole (which
+# is what a patch does) drops nothing.
+- id: llm-deepseek
+  config:
+    reasoningEffort: !!js process.env.GSB_DSH_EFFORT || 'high'
+
+# The event stream the harness reads. sandbox.sh installs script/dsh_stream.mjs
+# as gsb-stream/index.mjs under the profile, with script/dsh_stream_package.json
+# beside it as that directory's manifest, so the relative name resolves against
+# the profile directory and the plugin-package inventory dsh-base runs on every
+# request finds an owning package with a version -- rather than walking up to the
+# profile's own versionless manifest, which it rejects by throwing, failing every
+# request with REQUEST_EXTENSION.
+- insert:
+    - id: gsb-stream
+      name: './gsb-stream/index.mjs'
+
+    # The clock, which dsh leaves disabled by default. The solver prompt states
+    # a deadline and tells the agent to run `date +%s` against it, but an agent
+    # only learns the time when it spends a tool call to ask -- and a run that
+    # burns its budget inside one long generation never gets the chance. This
+    # appends the sampled time, and the gap since the last model-visible
+    # message, to every step's request instead, so pacing costs nothing.
+    # refreshIntervalMs: 0 means every step rather than on an interval.
+    #
+    # timeZone is deliberately unset: node then resolves the host zone from
+    # /etc/localtime, which is the same zone eval_single_harness.py's time.localtime()
+    # formats the stated deadline in, so the two agree. The injected text also
+    # carries a "browser time zone ... unavailable, ask the user to clarify"
+    # line that is meaningless here; harmless, since a headless run mounts no
+    # ask_user_question tool for it to act on.
+    - id: time-context
+      name: '@deepseek-ai/dsh-time-context'
+      config:
+        refreshIntervalMs: 0

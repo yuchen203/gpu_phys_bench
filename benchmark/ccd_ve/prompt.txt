@@ -1,0 +1,91 @@
+Implement the vertex-edge continuous collision detection of a cloth simulator in CUDA, exposed to Python as a pybind11 extension module. Use xmake for compilation. Use FP32 (single-precision floating point) throughout the entire implementation. Do not use FP64 (double-precision floating point) for any computation or storage. Make the implementation as fast as you can: its GPU time is measured and reported, so optimize the CUDA code for performance. Do not tailor the implementation or its optimizations to the example input that run_ccd_ve.py builds: it must be correct and efficient for any valid input as specified below, and must not rely on properties that happen to hold for that particular example.
+
+1. Numerical Scheme
+
+A cloth solver proposes a new position for every vertex and then has to find out what the cloth ran into on the way there. Testing the proposed state alone is not enough: a vertex can be clear of an edge before the step and clear of it after, having passed close by in between, and nothing about either state says so. This task asks the question the whole way along the step -- did this vertex come within the cloth's thickness of this edge, and if so when -- for every vertex against every edge of the same mesh.
+
+Every vertex travels in a straight line from where it starts to where it is proposed to end, at a constant rate, over a step whose duration is taken as 1. Writing x for the start and y for the end, vertex i is at
+
+    p_i(t) = x_i + t * ( y_i - x_i )        for t in [0, 1]
+
+and the two endpoints of an edge move the same way.
+
+For a vertex p and an edge running from a to b, all three moving, write
+
+    E(t) = b(t) - a(t)          W(t) = p(t) - a(t)
+
+The point of the edge nearest the vertex is the foot of the perpendicular, pushed back onto the segment if it falls off either end:
+
+    s(t) = ( W . E ) / ( E . E )    clamped to [0, 1]
+
+with s taken as 0 when E . E is 0, which is a degenerate edge whose nearest point is its own start. The squared distance from the vertex to the edge is then
+
+    D(t)  =  | W(t) - s(t) * E(t) |^2
+
+and the pair is in contact whenever D(t) is at most h^2, where h is the thickness, given as an input.
+
+Note what that clamp does to the shape of the answer. Without it D would be a ratio of polynomials and the contact times would be roots of a quartic. With it D is not a polynomial at all: it is the perpendicular distance while the foot lies on the segment and the distance to whichever endpoint is nearest while it does not, and it changes from one to the other at times that are themselves unknown in advance. That is the whole difficulty of this primitive, and it is why the times are found by evaluating D rather than by solving for it.
+
+Write
+
+    F(t)  =  D(t) - h^2
+
+so the pair is in contact exactly where F(t) <= 0, and the pair's time of impact is the earliest t in [0, 1] at which that holds. It is found as follows, and the procedure is part of the specification because the answer depends on it.
+
+  - If F(0) <= 0 the pair is already within the thickness before the step begins, and the time of impact is 0.
+
+  - Otherwise F is sampled on a uniform grid of 64 intervals. Evaluate F at
+
+        t_k = k / 64        for k = 1, 2, ... 64
+
+    in increasing order, and stop at the first k for which F(t_k) <= 0. If there is no such k, the pair has no impact.
+
+  - Otherwise the crossing lies in [ t_{k-1} , t_k ], because F was positive at t_{k-1} and is not positive at t_k, and it is located by bisection: with lo = t_{k-1} and hi = t_k, repeat exactly 30 times, taking m = ( lo + hi ) / 2, and replacing lo by m if F(m) > 0 and hi by m otherwise. The time of impact is then ( lo + hi ) / 2.
+
+Thirty halvings take a bracket of width 1/64 far below the spacing of a float32 near 1, so the result is the same whatever an implementation does after that; the count is fixed, and so is the number of intervals, so that the answer is the same for everyone.
+
+The sampling is the part to be careful about, because it is what makes this well defined rather than exact. A pair that dips inside the thickness and back out again between two neighbouring samples is not seen at all, so a coarse enough sampling gives a different -- and worse -- answer. The count is part of the specification rather than a matter of taste, so that every implementation answers the same question: one that samples more finely is not more accurate here, and one that samples more coarsely is wrong.
+
+What is not tested. A vertex is never tested against an edge it is an endpoint of. It lies on that edge at every instant, so the distance is zero and the time of impact would be 0 for every vertex of the mesh; a real solver excludes those pairs by connectivity, and so does this task. Every other vertex-edge pair of the mesh is tested.
+
+The answer wanted for each vertex is the earliest time of impact it has with any edge,
+
+    toi_i  =  min over all edges it is not an endpoint of  ( the time of impact of that pair )
+
+taking the minimum over only those pairs that have one. A vertex with no impact at all reports 1, which is the end of the step: the step got that far without this vertex meeting anything.
+
+2. Neighbourhood
+
+The mesh occupies a bounded region of space whose extent is deliberately not an input, since everything above is written in terms of a vertex and an edge, so any implementation that needs to know where the cloth is can read it off the positions themselves -- the start and the end positions both, since everything moves during the step.
+
+Nothing in the specification prescribes how candidate pairs are found. Testing every vertex against every edge is correct and far too slow. Three things make the search here different from a query on the proposed state. Neither object is where it starts: the vertex sweeps a segment and the edge sweeps the surface between its two poses, so a structure that narrows the search has to bound where each of them travels rather than where either of them is. The two are not the same kind of object -- an edge is spread over two vertices that may be far apart, so its bound is larger than a vertex's, which is worth knowing before choosing how to store them. And the pair counts as touching at a distance rather than at a point, so a bound that only encloses the two swept objects is not enough on its own: a vertex and an edge can be within the thickness while the volumes they swept stay apart, and the thickness has to be allowed for somewhere in the search or those pairs are lost. The choice is yours as long as every pair with an impact contributes.
+
+3. Mesh
+
+The input is a triangle mesh given by its edges, at two instants:
+- par_x, shape (3, num_vertices), vertex positions at the start of the step
+- par_y, shape (3, num_vertices), proposed vertex positions at the end of the step
+- par_edge, shape (2, num_edges), int32, the two endpoint indices of each edge
+
+par_x[c, i] is component c of vertex i's start position, c = 0, 1, 2 for x, y, z, and par_y the same for its end. par_edge[k, e] is endpoint k of edge e, an index into the vertices. Every index is in range, and the two endpoints of an edge are always two different vertices. The vertex count and the edge count are inferred from those shapes. Alongside them is the thickness h, passed as par_h, a single positive scalar.
+
+The output is one value per vertex:
+- o_toi, shape (num_vertices,), the earliest time of impact of that vertex, or 1 if it has none
+
+in the same vertex order as the input.
+
+4. Interface
+
+Fill in the implementation in the single file ccd_ve_gen.cu and build it into the Python extension ccd_ve_gen.so with the provided xmake.lua. The file already defines the `CcdVe` class, its pybind11 bindings, and the module init; the comments above the class describe the input and output format -- what each array holds -- and the comments inside it name each device buffer and member. The class already implements `input()`, `exec()` and `output()`: `input()` validates the arrays, stores the scalar parameters in members, copies each input array into a device buffer with the same layout, allocates a device buffer for each output, and then calls `allocate()`; `exec()` records a CUDA start event, calls `compute()`, synchronizes the device, records the stop event, and returns the elapsed GPU time in milliseconds; `output()` copies the output device buffers into the arrays it is given. Do not modify `input()`, `exec()`, `output()`, the destructor, the error helper, the bindings, or the members `input()` sets, and do not change what they do indirectly -- through macros, overloads or wrappers that redefine the CUDA calls or names they use, whether in the source file or through xmake.lua. The working directory also contains run_ccd_ve.py, whose `run(folder, name)` builds the benchmark's input mesh and drives one compiled module, so you can call `run(".", "ccd_ve_gen")` to exercise your own build and read back its timing and output. You may change the compilation flags in xmake.lua (optimization, architecture or register options, for example), but not its defines, include paths, forced includes, source files, targets or build scripts. For scoring, the extension is rebuilt from your source file and xmake.lua in a clean directory, with the fixed code above restored from the original skeleton -- so keep it, and the "===== Fixed" and "===== Implement below" marker comments, in place; a prebuilt .so you leave behind is not used. Each timed call runs in a fresh process, after warm-up calls on other inputs of the same kind, and the output of the timed call is the one checked.
+
+You implement the three private methods marked in the file, and may add members, device functions and kernels:
+
+- `allocate()` allocates whatever extra memory `compute()` needs -- device memory with cudaMalloc or its variants, or pinned host memory with cudaMallocHost -- sized from the vertex and edge counts and the thickness. It may compute sizes and constants from those, and must do nothing else: no kernel launches, memory copies, memsets or other GPU work, no device, stream or kernel configuration (such as cudaFuncSetAttribute, cudaFuncSetCacheConfig, cudaDeviceSetLimit or an L2 access policy) and no creation of streams, events, CUDA graphs or library handles (do both in `compute()`), and nothing that reads the input data. Size queries that launch nothing (such as a CUB call with a null temporary buffer) and read-only queries of device or kernel properties are allowed. Storage whose size depends on the values in the input data, rather than only on the array shapes and scalar parameters, cannot be sized here: either reserve a bound computed from the shapes and scalar parameters, or allocate it inside `compute()`, where the allocation is timed.
+- `compute()` performs the entire query. It reads the input device buffers, which it may overwrite, and writes the results into the output device buffers.
+- `release()` frees what `allocate()` allocated.
+
+Only the time `exec()` returns is scored, and it covers `compute()` alone, so everything you implement that belongs to the query must run inside `compute()`, on every call -- including whatever search structure the query needs and whatever it takes to find the extent of the mesh, any conversion of the input buffers into another layout, and any zero-initialization of buffers. Do not perform any part of it anywhere else: not in `allocate()` or `release()`, not in constructors, static or global initializers or the module init, not on a host thread that outlives `compute()`, and not by reusing results from an earlier call.
+
+Do not read or write any files: nothing is loaded from disk, and the times of impact must be written into the output device buffer, from which `output()` copies them, rather than saved to o_toi.npy or anywhere else.
+
+Report CUDA errors as Python exceptions (e.g. throw std::runtime_error, which pybind11 maps to a Python exception); the file's ck() helper does this for a CUDA call.
